@@ -139,6 +139,30 @@ fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     }
     Some(first.value.as_str())
 }
+fn allowed_post_origin(req: &Request, expected: &str) -> bool {
+    let count = req
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Origin"))
+        .count();
+    let site_count = req
+        .headers()
+        .iter()
+        .filter(|h| h.field.equiv("Sec-Fetch-Site"))
+        .count();
+    if count > 1 || site_count > 1 {
+        return false;
+    }
+    let site = header(req, "Sec-Fetch-Site");
+    if site.is_some_and(|s| s != "same-origin") {
+        return false;
+    }
+    match header(req, "Origin") {
+        Some(origin) if origin == expected => true,
+        None | Some("null") => site == Some("same-origin"),
+        _ => false,
+    }
+}
 fn session_id(req: &Request) -> Option<String> {
     let cookie = header(req, "Cookie")?;
     let mut ids = cookie
@@ -295,7 +319,7 @@ impl Lab {
         Reply::html(page(&html))
     }
     fn post(&mut self, req: &mut Request, origin: &str) -> Reply {
-        if header(req, "Origin") != Some(origin) {
+        if !allowed_post_origin(req, origin) {
             return Reply::text(403, "Недопустимый источник запроса.");
         }
         let path = req.url().to_owned();
@@ -429,7 +453,7 @@ impl Lab {
 }
 fn send(req: Request, r: Reply) -> Result<()> {
     let mut response = Response::from_data(r.web.body).with_status_code(StatusCode(r.web.status));
-    for (n,v) in [("Content-Type",r.web.content_type),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")]{response.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
+    for (n,v) in [("Content-Type",r.web.content_type),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","same-origin"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")]{response.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
     if let Some(c) = r.cookie {
         response.add_header(Header::from_bytes(b"Set-Cookie", c.as_bytes()).map_err(|_| "cookie")?);
     }

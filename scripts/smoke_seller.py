@@ -18,7 +18,7 @@ with socket.socket() as sock:
 origin = f"http://127.0.0.1:{port}"
 process = subprocess.Popen([str(exe), str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-def request(path, method="GET", data=None, cookie=None, cross_origin=None, raw=None):
+def request(path, method="GET", data=None, cookie=None, cross_origin=None, raw=None, fetch_site=None, omit_origin=False):
     conn = http.client.HTTPConnection("127.0.0.1",port,timeout=5)
     headers = {}
     if cookie:
@@ -27,7 +27,10 @@ def request(path, method="GET", data=None, cookie=None, cross_origin=None, raw=N
     if method == "POST":
         body = raw if raw is not None else urlencode(data or {})
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-        headers["Origin"] = cross_origin if cross_origin is not None else origin
+        if not omit_origin:
+            headers["Origin"] = cross_origin if cross_origin is not None else origin
+        if fetch_site is not None:
+            headers["Sec-Fetch-Site"] = fetch_site
     try:
         conn.request(method,path,body=body,headers=headers)
         r=conn.getresponse()
@@ -73,6 +76,14 @@ try:
     assert "script-src 'self'" in headers["Content-Security-Policy"]
     assert request("/seller.js")[0]==200
     assert request("/seller/new","POST",cross_origin="https://invalid.example")[0]==403
+    assert headers["Referrer-Policy"]=="same-origin"
+    assert request("/seller/new","POST",cross_origin="null")[0]==403
+    assert request("/seller/new","POST",omit_origin=True)[0]==403
+    assert request("/seller/new","POST",cross_origin="null",fetch_site="cross-site")[0]==403
+    assert request("/seller/new","POST",cross_origin="https://invalid.example",fetch_site="same-origin")[0]==403
+    assert request("/seller/new","POST",fetch_site="same-site")[0]==403
+    assert request("/seller/new","POST",cross_origin="null",fetch_site="same-origin")[0]==303
+    assert request("/seller/new","POST",omit_origin=True,fetch_site="same-origin")[0]==303
     a,csrf_a=account()
     b,csrf_b=account()
     d={"csrf":csrf_a,"title":"Тестовый велосипед","city":"Москва","price":"1200","currency":"RUB","description":"Тест <script>example</script>","photo":base64.b64encode(png()).decode()}
