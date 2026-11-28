@@ -829,6 +829,7 @@ checksum = "4f933a4265d5cdad61d19bbdfc972ea5726d56cd8d3d57b8f2d3c365dd42bee9"
 name = "peoplemarket-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "image",
  "nostr",
  "rusqlite",

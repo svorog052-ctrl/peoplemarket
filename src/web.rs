@@ -49,6 +49,7 @@ pub struct CatalogWeb<'a> {
     db: &'a PersistentCatalog,
     media: &'a MirroredMedia,
     approved: &'a ApprovedPhotos,
+    seller_nav: bool,
 }
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -111,6 +112,19 @@ impl<'a> CatalogWeb<'a> {
             db,
             media,
             approved,
+            seller_nav: false,
+        }
+    }
+    pub fn with_seller_nav(mut self) -> Self {
+        self.seller_nav = true;
+        self
+    }
+    fn page(&self, title: &str, query: &str, content: &str) -> String {
+        let html = page(title, query, content);
+        if self.seller_nav {
+            html.replace("<span class=\"pill\">", "<a class=\"seller-nav\" href=\"/seller\">Кабинет продавца</a><span class=\"pill\">")
+        } else {
+            html
         }
     }
     pub fn get(&self, target: &str) -> WebResponse {
@@ -196,7 +210,7 @@ impl<'a> CatalogWeb<'a> {
         if !html.contains("<article") {
             html.push_str("<p class=\"empty\">Ничего не найдено. Попробуйте другое слово. <a href=\"/\">Все объявления</a></p>");
         }
-        WebResponse::html(page("Каталог", q, &html))
+        WebResponse::html(self.page("Каталог", q, &html))
     }
     fn detail(&self, id: &str) -> WebResponse {
         let e = match self.db.active_by_id(id) {
@@ -218,7 +232,7 @@ impl<'a> CatalogWeb<'a> {
             photos.push_str("<div class=\"placeholder\">Нет фото</div>");
         }
         let html=format!("<a class=\"back\" href=\"/\">← Все объявления</a><section class=\"detail\"><div class=\"gallery\">{photos}</div><div><h1>{title}</h1><strong class=\"price\">{} {}</strong><p>{}</p><p class=\"description\">{}</p><p class=\"trust\">Криптографическая подпись проверена. Личность и товар не проверены.</p></div></section>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)),escape(&e.content));
-        WebResponse::html(page("Объявление", "", &html))
+        WebResponse::html(self.page("Объявление", "", &html))
     }
     fn photo(&self, id: &str, hash: &str) -> WebResponse {
         let Ok(blob) = BlobId::parse(hash) else {

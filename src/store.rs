@@ -389,6 +389,51 @@ impl PersistentCatalog {
             None => Ok(None),
         }
     }
+    pub(crate) fn owned_heads(
+        &self,
+        author: PublicKey,
+        limit: usize,
+    ) -> Result<Vec<Event>, StoreError> {
+        if limit == 0 || limit > 100 {
+            return Err(StoreError::Limit);
+        }
+        let mut stmt=self.conn.prepare("SELECT json FROM heads WHERE author=?1 AND json IS NOT NULL ORDER BY created DESC,event_id ASC LIMIT ?2")?;
+        let rows = stmt.query_map(params![author.to_hex(), limit as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let e = Event::from_json(row?).map_err(|_| StoreError::Schema)?;
+            e.verify().map_err(|_| StoreError::Schema)?;
+            out.push(e);
+        }
+        Ok(out)
+    }
+    pub(crate) fn owned_head(
+        &self,
+        author: PublicKey,
+        id: &str,
+    ) -> Result<Option<Event>, StoreError> {
+        if !hex_id(id) {
+            return Ok(None);
+        }
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM heads WHERE author=?1 AND event_id=?2 AND json IS NOT NULL",
+                params![author.to_hex(), id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => {
+                let e = Event::from_json(json).map_err(|_| StoreError::Schema)?;
+                e.verify().map_err(|_| StoreError::Schema)?;
+                Ok(Some(e))
+            }
+            None => Ok(None),
+        }
+    }
     /// Literal token search, not arbitrary FTS query syntax. Returns active signed claims only.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Event>, StoreError> {
         if query.len() > 256 || limit == 0 || limit > 100 {

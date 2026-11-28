@@ -131,3 +131,6 @@ pub use media::{prepare_photo, BlobId, MediaError, MirroredMedia, PhotoManifest,
 
 mod web;
 pub use web::{ApprovedPhotos, CatalogWeb, WebResponse};
+
+mod seller;
+pub use seller::{SellerDesk, SellerError};

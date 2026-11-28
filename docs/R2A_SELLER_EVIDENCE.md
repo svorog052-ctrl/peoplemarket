@@ -1,0 +1,18 @@
+# R2A seller laboratory evidence — 2026-11-28
+
+Baseline 74e0cd8 (CI run 46131856745 succeeded). This is a local interactive lab slice, not public R2 pilot acceptance.
+
+Implemented ephemeral SellerDesk (one independent signing key per test account), own-head queries, generated listing identities, signed create/edit/sold/address deletion, monotonic revisions bounded by the existing future-time policy, stale event-ID rejection, ownership checks, original publication timestamp, retained photo references when no replacement is supplied, and 20 lifetime creates per desk. Sold listings remain visible in the owner's panel but not in public catalog. The existing read-only demo remains available as a separate example.
+
+New seller_catalog example: loopback-only HTTP on 127.0.0.1, browser form/session cookies (HttpOnly, SameSite=Strict, scoped to /seller), separate CSRF token and exact Host/Origin checks, bounded URL-encoded bodies, strict duplicate field rejection, local image upload via browser JavaScript, normalized/verified two-copy storage, local approval for synthetic lab images, escaped HTML, CSP and no-store. Lab caps: 8 temporary accounts, 160 successful mutations, 24 upload attempts, 1 MiB per photo, 4 MiB form. One replacement photo per edit; no real user data. All session keys are in memory, never printed, no permanent key recovery or authentication. Logout/restart loses control of the temporary identity; the lab is not a permanent account system. The server exits after 30 minutes idle; no real trades, private messages, external publishing or payment.
+
+Verification on DOM:
+- Test-first suite failed to compile before seller APIs existed; implementation passed two new Rust integration tests (ownership, stale revision, lifecycle, replay protection, photo retention).
+- Actual HTTP smoke launched a separate temporary listener and passed: two isolated cookie sessions, bad Origin and CSRF rejected, malformed photo and duplicate form rejected, upload/creation, signed image served, cross-account edit/delete denied, old event and photo URL revoked, price edit retains image, sold/deletion and logout.
+- First full rebuild failed because the prior read-only web_catalog.exe process held its executable open on Windows. Stopped only the verified previous project process (PID 22120). Reran cargo test --locked: 33 passed, 0 failed. cargo clippy --locked --all-targets -- -D warnings and cargo fmt --check exited 0.
+- First seller example compile exposed tiny_http header name static-lifetime requirement; fixed before HTTP smoke.
+- No new paid API calls, server rentals or external model calls.
+
+Run: cargo run --locked --example seller_catalog -- 8788; open http://127.0.0.1:8788/seller on the same computer. For the HTTP smoke: cargo build --locked --example seller_catalog; python scripts/smoke_seller.py (Windows py -3 -X utf8). CI runs the same smoke on both platforms.
+
+Limitations: no visual browser test yet; the script tests HTTP, not JavaScript execution or mobile rendering. Local server has no production-grade authentication, TLS, durable user identities, recovery, rate limiting, robust concurrent body/connection quotas, cross-device deployment, real moderation/appeals, or independently hosted media. The auto-approved demo photo is not content moderation. Abnormally terminated lab processes may leave synthetic temp files under target. The test server may use a free port that becomes occupied before bind, in which case smoke fails safely. Do not expose to the internet. This does not satisfy R1C scale/independent media or closed-pilot release gates. Next: independent media transport, persistent identity and moderation design reviewed by Codex, scale and failure tests.

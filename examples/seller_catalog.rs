@@ -1,0 +1,492 @@
+//! Single-process, loopback-only seller lab. Synthetic/test data only.
+use base64::{engine::general_purpose::STANDARD, Engine};
+use nostr::prelude::*;
+use peoplemarket_core::{
+    prepare_photo, ApprovedPhotos, CatalogWeb, ListingDraft, MirroredMedia, PersistentCatalog,
+    SellerDesk, SellerError, WebResponse,
+};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt::Write as _,
+    io::Read,
+    net::SocketAddr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+const MAX_FORM: usize = 4 * 1024 * 1024;
+const MAX_PHOTO: usize = 1024 * 1024;
+const MAX_ACCOUNTS: usize = 8;
+const SCRIPT: &str = include_str!("seller.js");
+
+struct Session {
+    desk: SellerDesk,
+    csrf: String,
+}
+struct Lab {
+    db: PersistentCatalog,
+    media: MirroredMedia,
+    approved: ApprovedPhotos,
+    sessions: HashMap<String, Session>,
+    accounts: usize,
+    uploads: usize,
+    mutations: usize,
+}
+struct Reply {
+    web: WebResponse,
+    cookie: Option<String>,
+    location: Option<&'static str>,
+}
+impl Reply {
+    fn web(web: WebResponse) -> Self {
+        Self {
+            web,
+            cookie: None,
+            location: None,
+        }
+    }
+    fn text(status: u16, text: &str) -> Self {
+        Self::web(WebResponse {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: text.as_bytes().to_vec(),
+        })
+    }
+    fn html(s: String) -> Self {
+        Self::web(WebResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: s.into_bytes(),
+        })
+    }
+    fn redirect(cookie: Option<String>) -> Self {
+        Self {
+            web: WebResponse {
+                status: 303,
+                content_type: "text/plain; charset=utf-8",
+                body: Vec::new(),
+            },
+            cookie,
+            location: Some("/seller"),
+        }
+    }
+}
+fn random() -> String {
+    Keys::generate().public_key().to_hex()
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+fn tag<'a>(e: &'a Event, name: &str, index: usize) -> &'a str {
+    e.tags
+        .iter()
+        .find(|t| t.as_slice().first().is_some_and(|s| s == name))
+        .and_then(|t| t.as_slice().get(index))
+        .map(String::as_str)
+        .unwrap_or("")
+}
+fn page(content: &str) -> String {
+    format!(
+        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Кабинет продавца · PeopleMarket</title><link rel="stylesheet" href="/style.css"><script defer src="/seller.js"></script></head><body><header><div class="top"><a class="brand" href="/">People<span>Market</span></a><a href="/">Каталог</a></div></header><main><div class="notice">Лабораторный режим. Только вымышленные товары и тестовые фото. Не вводите личные данные. Аккаунты и ключи временные.</div>{content}</main><footer>Без платного продвижения · Реальные сделки недоступны</footer></body></html>"#
+    )
+}
+fn form(e: Option<&Event>, csrf: &str) -> String {
+    let (action, title, city, price, currency, desc, heading) = match e {
+        Some(e) => (
+            format!("/seller/edit/{}", e.id.to_hex()),
+            tag(e, "title", 1),
+            tag(e, "location", 1),
+            tag(e, "price", 1),
+            tag(e, "price", 2),
+            e.content.as_str(),
+            "Редактировать объявление",
+        ),
+        None => (
+            "/seller/create".into(),
+            "",
+            "",
+            "",
+            "RUB",
+            "",
+            "Новое объявление",
+        ),
+    };
+    format!(
+        r#"<section class="seller-panel"><h2>{heading}</h2><form class="listing-form" action="{action}" method="post"><input type="hidden" name="csrf" value="{csrf}"><label>Название<input name="title" maxlength="120" required value="{}"></label><label>Город<input name="city" maxlength="120" required value="{}"></label><div class="form-row"><label>Цена (целое число)<input name="price" type="number" min="0" max="999999999999" step="1" required value="{}"></label><label>Валюта<input name="currency" maxlength="3" pattern="[A-Z]{{3}}" required value="{}"></label></div><label>Описание<textarea name="description" rows="5" maxlength="4000">{}</textarea></label><label>Тестовое фото (необязательно, до 1 МБ)<input type="file" name="picture" accept="image/jpeg,image/png,image/webp"></label><p class="notice">При редактировании без нового фото сохраняется предыдущее.</p><button class="primary" type="submit">Сохранить</button><p role="status" aria-live="polite"></p></form></section>"#,
+        esc(title),
+        esc(city),
+        esc(price),
+        esc(currency),
+        esc(desc)
+    )
+}
+fn header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    let mut matching = req.headers().iter().filter(|h| h.field.equiv(name));
+    let first = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(first.value.as_str())
+}
+fn session_id(req: &Request) -> Option<String> {
+    let cookie = header(req, "Cookie")?;
+    let mut ids = cookie
+        .split(';')
+        .filter_map(|s| s.trim().strip_prefix("pm_seller_lab="));
+    let id = ids.next()?;
+    if ids.next().is_some() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(id.into())
+}
+fn decode(s: &str) -> Option<String> {
+    let mut v = Vec::with_capacity(s.len());
+    let mut i = s.bytes();
+    while let Some(c) = i.next() {
+        match c {
+            b'+' => v.push(b' '),
+            b'%' => {
+                let a = (i.next()? as char).to_digit(16)?;
+                let b = (i.next()? as char).to_digit(16)?;
+                v.push((a * 16 + b) as u8);
+            }
+            _ => v.push(c),
+        }
+    }
+    let s = String::from_utf8(v).ok()?;
+    if s.contains('\0') {
+        return None;
+    }
+    Some(s)
+}
+fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
+    if header(req, "Content-Type")?.split(';').next()?.trim() != "application/x-www-form-urlencoded"
+    {
+        return None;
+    }
+    let length = header(req, "Content-Length")?.parse::<usize>().ok()?;
+    if length > MAX_FORM || req.body_length() != Some(length) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    req.as_reader()
+        .take((MAX_FORM + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() != length {
+        return None;
+    }
+    let raw = String::from_utf8(raw).ok()?;
+    let mut map = HashMap::new();
+    if raw.is_empty() {
+        return Some(map);
+    }
+    for part in raw.split('&') {
+        if map.len() >= 8 {
+            return None;
+        }
+        let (k, v) = part.split_once('=')?;
+        let k = decode(k)?;
+        let v = decode(v)?;
+        if !matches!(
+            k.as_str(),
+            "csrf" | "title" | "city" | "price" | "currency" | "description" | "photo" | "picture"
+        ) || map.insert(k, v).is_some()
+        {
+            return None;
+        }
+    }
+    Some(map)
+}
+fn draft(f: &HashMap<String, String>) -> Option<ListingDraft> {
+    let price = f.get("price")?;
+    if price.is_empty() || price.len() > 12 || !price.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let desc = f.get("description")?;
+    if desc.len() > 4000 * 4 {
+        return None;
+    }
+    Some(ListingDraft {
+        id: String::new(),
+        title: f.get("title")?.clone(),
+        city: f.get("city")?.clone(),
+        price: price.parse().ok()?,
+        currency: f.get("currency")?.clone(),
+        description: desc.replace("\r\n", "\n").replace('\r', "\n"),
+    })
+}
+fn seller_error(e: SellerError) -> Reply {
+    match e {
+        SellerError::NotOwned => Reply::text(404, "Объявление недоступно или уже изменено."),
+        SellerError::Conflict | SellerError::Clock => {
+            Reply::text(409, "Конфликт версий. Обновите страницу.")
+        }
+        SellerError::Limit => Reply::text(429, "Достигнут лимит тестового аккаунта."),
+        SellerError::Invalid => Reply::text(400, "Проверьте поля объявления."),
+        SellerError::Store(_) => Reply::text(500, "Хранилище недоступно."),
+    }
+}
+impl Lab {
+    fn get(&self, req: &Request) -> Reply {
+        let path = req.url();
+        if path == "/seller.js" {
+            return Reply::web(WebResponse {
+                status: 200,
+                content_type: "application/javascript; charset=utf-8",
+                body: SCRIPT.as_bytes().to_vec(),
+            });
+        }
+        if path != "/seller" && !path.starts_with("/seller/edit/") {
+            return Reply::web(
+                CatalogWeb::new(&self.db, &self.media, &self.approved)
+                    .with_seller_nav()
+                    .get(path),
+            );
+        }
+        let session = session_id(req).and_then(|id| self.sessions.get(&id));
+        let Some(s) = session else {
+            if path != "/seller" {
+                return Reply::text(403, "Откройте тестовый кабинет.");
+            }
+            return Reply::html(page(
+                r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте временный тестовый аккаунт. Он действует только в этом браузере до завершения процесса.</p><form action="/seller/new" method="post"><button class="primary">Создать тестовый аккаунт</button></form></section>"#,
+            ));
+        };
+        if let Some(id) = path.strip_prefix("/seller/edit/") {
+            return match s.desk.get(&self.db, id) {
+                Ok(e) if tag(&e, "status", 1) != "sold" => {
+                    Reply::html(page(&form(Some(&e), &s.csrf)))
+                }
+                Ok(_) => Reply::text(409, "Товар уже отмечен проданным."),
+                Err(e) => seller_error(e),
+            };
+        }
+        let events = match s.desk.list(&self.db) {
+            Ok(v) => v,
+            Err(e) => return seller_error(e),
+        };
+        let mut html=format!("<section class=\"seller-panel\"><h1>Мои объявления</h1><p class=\"notice\">Тестовый ключ: {}…</p><form action=\"/seller/logout\" method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Завершить тестовую сессию</button></form>",&s.desk.author().to_hex()[..12],s.csrf);
+        if events.is_empty() {
+            html.push_str("<p>У вас пока нет объявлений.</p>");
+        }
+        for e in events {
+            let id = e.id.to_hex();
+            let sold = tag(&e, "status", 1) == "sold";
+            let _=write!(html,"<article class=\"seller-item\"><div><strong>{}</strong><p>{} {} · {}</p></div><div class=\"actions\">",esc(tag(&e,"title",1)),esc(tag(&e,"price",1)),esc(tag(&e,"currency",2)),if sold{"Продано"}else{"Активно"});
+            if !sold {
+                let _=write!(html,"<a href=\"/listing/{id}\">Открыть</a><a href=\"/seller/edit/{id}\">Изменить</a><form method=\"post\" action=\"/seller/sold/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Продано</button></form>",s.csrf);
+            }
+            let _=write!(html,"<form method=\"post\" action=\"/seller/delete/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"danger\">Удалить</button></form></div></article>",s.csrf);
+        }
+        html.push_str("</section>");
+        html.push_str(&form(None, &s.csrf));
+        Reply::html(page(&html))
+    }
+    fn post(&mut self, req: &mut Request, origin: &str) -> Reply {
+        if header(req, "Origin") != Some(origin) {
+            return Reply::text(403, "Недопустимый источник запроса.");
+        }
+        let path = req.url().to_owned();
+        if !path.starts_with("/seller/") {
+            return Reply::text(405, "Недоступно.");
+        }
+        let Some(f) = fields(req) else {
+            return Reply::text(400, "Некорректная форма или размер запроса.");
+        };
+        if path == "/seller/new" {
+            if !f.is_empty() {
+                return Reply::text(400, "Некорректная форма.");
+            }
+            if session_id(req).is_some_and(|id| self.sessions.contains_key(&id)) {
+                return Reply::redirect(None);
+            }
+            if self.accounts >= MAX_ACCOUNTS {
+                return Reply::text(429, "Лимит тестовых аккаунтов.");
+            }
+            let token = random();
+            self.sessions.insert(
+                token.clone(),
+                Session {
+                    desk: SellerDesk::new(),
+                    csrf: random(),
+                },
+            );
+            self.accounts += 1;
+            return Reply::redirect(Some(format!(
+                "pm_seller_lab={token}; Path=/seller; HttpOnly; SameSite=Strict"
+            )));
+        }
+        let Some(token) = session_id(req) else {
+            return Reply::text(403, "Нет тестовой сессии.");
+        };
+        let Some(s) = self.sessions.get_mut(&token) else {
+            return Reply::text(403, "Нет тестовой сессии.");
+        };
+        if f.get("csrf") != Some(&s.csrf) {
+            return Reply::text(403, "Проверка формы не пройдена.");
+        }
+        if path == "/seller/logout" {
+            if f.len() != 1 {
+                return Reply::text(400, "Некорректная форма.");
+            }
+            self.sessions.remove(&token);
+            return Reply::redirect(Some(
+                "pm_seller_lab=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
+            ));
+        }
+        if self.mutations >= 160 {
+            return Reply::text(429, "Лимит операций тестового сервера.");
+        }
+        if let Some(id) = path
+            .strip_prefix("/seller/sold/")
+            .or_else(|| path.strip_prefix("/seller/delete/"))
+        {
+            if f.len() != 1 {
+                return Reply::text(400, "Некорректная форма.");
+            }
+            let r = if path.starts_with("/seller/sold/") {
+                s.desk.mark_sold(&mut self.db, id, now())
+            } else {
+                s.desk.delete(&mut self.db, id, now())
+            };
+            return match r {
+                Ok(_) => {
+                    self.mutations += 1;
+                    Reply::redirect(None)
+                }
+                Err(e) => seller_error(e),
+            };
+        }
+        let edit = path.strip_prefix("/seller/edit/");
+        if path != "/seller/create" && edit.is_none() {
+            return Reply::text(404, "Не найдено.");
+        }
+        if let Some(id) = edit {
+            if let Err(e) = s.desk.get(&self.db, id) {
+                return seller_error(e);
+            }
+        }
+        let Some(d) = draft(&f) else {
+            return Reply::text(400, "Проверьте поля объявления.");
+        };
+        // "picture" is present only in no-JS form submissions; never accept an arbitrary path.
+        if f.get("picture").is_some_and(|v| !v.is_empty()) {
+            return Reply::text(400, "Для фото включите JavaScript.");
+        }
+        let prepared = if let Some(encoded) = f.get("photo").filter(|v| !v.is_empty()) {
+            if self.uploads >= 24 || encoded.len() > MAX_PHOTO.div_ceil(3) * 4 {
+                return Reply::text(429, "Лимит тестовых фото.");
+            }
+            self.uploads += 1;
+            let Ok(bytes) = STANDARD.decode(encoded) else {
+                return Reply::text(400, "Некорректное фото.");
+            };
+            if bytes.len() > MAX_PHOTO {
+                return Reply::text(400, "Фото больше 1 МБ.");
+            }
+            match prepare_photo(&bytes) {
+                Ok(p) => Some(p),
+                Err(_) => return Reply::text(400, "Не удалось обработать фото."),
+            }
+        } else {
+            None
+        };
+        let manifest = match &prepared {
+            Some(p) => match self.media.store_photo(p) {
+                Ok(m) => Some(m),
+                Err(_) => return Reply::text(500, "Хранилище фото недоступно."),
+            },
+            None => None,
+        };
+        let r = if let Some(id) = edit {
+            s.desk.edit(&mut self.db, id, d, manifest.as_ref(), now())
+        } else {
+            s.desk.create(&mut self.db, d, manifest.as_ref(), now())
+        };
+        match r {
+            Ok(_) => {
+                if let Some(p) = prepared {
+                    self.approved.approve(&p);
+                }
+                self.mutations += 1;
+                Reply::redirect(None)
+            }
+            Err(e) => seller_error(e),
+        }
+    }
+}
+fn send(req: Request, r: Reply) -> Result<()> {
+    let mut response = Response::from_data(r.web.body).with_status_code(StatusCode(r.web.status));
+    for (n,v) in [("Content-Type",r.web.content_type),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")]{response.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
+    if let Some(c) = r.cookie {
+        response.add_header(Header::from_bytes(b"Set-Cookie", c.as_bytes()).map_err(|_| "cookie")?);
+    }
+    if let Some(l) = r.location {
+        response.add_header(Header::from_bytes(b"Location", l.as_bytes()).map_err(|_| "location")?);
+    }
+    req.respond(response)?;
+    Ok(())
+}
+fn main() -> Result<()> {
+    let port = std::env::args()
+        .nth(1)
+        .map(|p| p.parse::<u16>())
+        .transpose()?
+        .unwrap_or(8788);
+    if port == 0 {
+        return Err("port must be nonzero".into());
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+    let server = Server::http(addr)?;
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&target)?;
+    let temp = tempfile::tempdir_in(target)?;
+    let mut lab = Lab {
+        db: PersistentCatalog::open(temp.path().join("catalog.db"))?,
+        media: MirroredMedia::open(temp.path().join("a"), temp.path().join("b"))?,
+        approved: ApprovedPhotos::default(),
+        sessions: HashMap::new(),
+        accounts: 0,
+        uploads: 0,
+        mutations: 0,
+    };
+    println!("PeopleMarket seller lab ready: {origin}/seller (test only, ephemeral accounts)");
+    let mut last = Instant::now();
+    loop {
+        if last.elapsed() >= Duration::from_secs(1800) {
+            break;
+        }
+        let Some(mut req) = server.recv_timeout(Duration::from_secs(5))? else {
+            continue;
+        };
+        let r = if header(&req, "Host") != Some(host.as_str()) {
+            Reply::text(400, "Invalid Host")
+        } else if req.method() == &Method::Get {
+            last = Instant::now();
+            lab.get(&req)
+        } else if req.method() == &Method::Post {
+            last = Instant::now();
+            lab.post(&mut req, &origin)
+        } else {
+            Reply::text(405, "GET or POST only")
+        };
+        if let Err(e) = send(req, r) {
+            eprintln!("HTTP response failed: {e}");
+        }
+    }
+    Ok(())
+}
