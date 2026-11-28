@@ -34,3 +34,6 @@ jobs:
       - run: python scripts/smoke_portable_identity.py
 
       - run: python scripts/smoke_federation_preview.py
+
+      - run: cargo +stable build --locked --example web_identity
+      - run: python scripts/smoke_web_identity.py

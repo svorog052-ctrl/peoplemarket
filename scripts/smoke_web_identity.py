@@ -1,0 +1,99 @@
+"""R3G2 HTTP integration using isolated synthetic external signer processes."""
+import http.client,json,socket,subprocess,sys,tempfile,time
+from pathlib import Path
+base=Path(__file__).resolve().parents[1]
+suffix=".exe" if sys.platform=="win32" else ""
+exe=base/"target/debug/examples"/("web_identity"+suffix)
+signer=base/"target/debug/examples"/("portable_identity"+suffix)
+with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+origin=f"http://127.0.0.1:{port}"
+def req(path,data=None,cookie=None,headers=None):
+    c=http.client.HTTPConnection("127.0.0.1",port,timeout=10)
+    h={}
+    if data is not None:h.update({"Origin":origin,"Sec-Fetch-Site":"same-origin","Content-Type":"application/json"})
+    if cookie:h["Cookie"]=cookie
+    h.update(headers or {})
+    try:
+        c.request("GET" if data is None else "POST",path,body=json.dumps(data).encode() if data is not None else None,headers=h)
+        r=c.getresponse();return r.status,r.getheaders(),r.read()
+    finally:c.close()
+def js(r):return json.loads(r[2])
+def getcookie(r,name):
+    return next(v.split(";",1)[0] for k,v in r[1] if k.lower()=="set-cookie" and v.startswith(name+"="))
+def start(root):
+    p=subprocess.Popen([str(exe),str(root),str(port)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            try:
+                if req("/")[0]==200:return p
+            except OSError:pass
+            if p.poll() is not None:raise RuntimeError("server exited")
+            time.sleep(.2)
+        raise RuntimeError("server not ready")
+    except BaseException:p.terminate();p.wait(timeout=10);raise
+def stop(p):
+    if p is not None and p.poll() is None:p.terminate();p.wait(timeout=10)
+def client():
+    p=subprocess.Popen([str(signer),"--client"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8")
+    return p,json.loads(p.stdout.readline())
+def sign(p,challenge):
+    p.stdin.write(json.dumps(challenge)+"\n");p.stdin.flush()
+    return json.loads(p.stdout.readline())["proof"]
+def challenge(author):
+    r=req("/api/challenge",{"author":author})
+    assert r[0]==200
+    return js(r),getcookie(r,"pm_web_challenge")
+def login(p,author):
+    c,b=challenge(author);proof=sign(p,c)
+    r=req("/api/login",{"proof":proof},b)
+    assert r[0]==200 and js(r)["author"]==author
+    return getcookie(r,"pm_web_session"),proof,b
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp);(root/"web-identity-lab").touch()
+    server=a=b=None
+    try:
+        server=start(root);a,alice=client();b,bob=client()
+        assert req("/api/me")[0]==401
+        assert req("/identity.js")[0]==200 and b"window.nostr" in req("/identity.js")[2]
+        assert req("/identity.css")[0]==200
+        assert req("/",headers={"Host":"invalid.example"})[0]==400
+        assert req("/api/challenge",{"author":alice["author"]},headers={"Origin":"http://invalid.example"})[0]==403
+        assert req("/api/challenge",{"author":alice["author"]},headers={"Sec-Fetch-Site":"cross-site"})[0]==403
+        c,ac=challenge(alice["author"]);d,bc=challenge(bob["author"])
+        proof=sign(a,c)
+        assert req("/api/login",{"proof":proof})[0]==403
+        assert req("/api/login",{"proof":proof},"pm_web_challenge="+c["nonce"])[0]==403
+        assert req("/api/login",{"proof":proof},bc)[0]==403
+        assert req("/api/login",{"proof":proof},ac,headers={"Origin":"null"})[0]==403
+        r=req("/api/login",{"proof":proof},ac)
+        assert r[0]==200
+        alice_cookie=getcookie(r,"pm_web_session")
+        assert any("HttpOnly" in v and "SameSite=Strict" in v for k,v in r[1] if k.lower()=="set-cookie" and v.startswith("pm_web_session="))
+        assert req("/api/login",{"proof":proof},ac)[0]==403
+        r=req("/api/login",{"proof":sign(b,d)},bc);assert r[0]==200
+        bob_cookie=getcookie(r,"pm_web_session")
+        ma=js(req("/api/me",cookie=alice_cookie));mb=js(req("/api/me",cookie=bob_cookie))
+        assert ma["author"]==alice["author"] and mb["author"]==bob["author"] and ma["csrf"]!=mb["csrf"]
+        assert req("/api/publish",{"csrf":ma["csrf"],"event":alice["listing"]})[0]==401
+        assert req("/api/publish",{"csrf":"invalid","event":alice["listing"]},alice_cookie)[0]==403
+        assert req("/api/publish",{"csrf":ma["csrf"],"event":bob["listing"]},alice_cookie)[0]==403
+        raw=json.loads(alice["listing"]);raw["content"]="tampered"
+        assert req("/api/publish",{"csrf":ma["csrf"],"event":json.dumps(raw)},alice_cookie)[0]==422
+        r=req("/api/publish",{"csrf":ma["csrf"],"event":alice["listing"]},alice_cookie)
+        assert r[0]==200 and js(r)["outcome"]=="Added"
+        assert js(req("/api/publish",{"csrf":ma["csrf"],"event":alice["listing"]},alice_cookie))["outcome"]=="Duplicate"
+        assert js(req("/api/me",cookie=alice_cookie))["listings"]==[alice["listing"]]
+        assert js(req("/api/me",cookie=bob_cookie))["listings"]==[]
+        assert req("/api/logout",{"csrf":mb["csrf"]},alice_cookie)[0]==403
+        assert req("/api/logout",{"csrf":ma["csrf"]},alice_cookie)[0]==200
+        assert req("/api/me",cookie=alice_cookie)[0]==401
+        old,oldproof,oldchallenge=login(a,alice["author"])
+        stop(server);server=start(root)
+        assert req("/api/me",cookie=old)[0]==401
+        assert req("/api/login",{"proof":oldproof},oldchallenge)[0]==403
+        new,_,_=login(a,alice["author"])
+        assert js(req("/api/me",cookie=new))["listings"]==[alice["listing"]]
+        assert req("/seller")[0]==404 and req("/replication/v1/catalog")[0]==404
+        for p in (a,b):p.stdin.close();assert p.wait(timeout=10)==0
+    finally:stop(a);stop(b);stop(server)
+print("R3G2 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, logout, restart.")
