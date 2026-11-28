@@ -106,3 +106,6 @@ pub use relay::serve_local_connection;
 
 mod sync;
 pub use sync::{pull_peer, PullReport};
+
+mod media;
+pub use media::{prepare_photo, BlobId, MediaError, MirroredMedia, PhotoManifest, PreparedPhoto};

@@ -11,3 +11,6 @@ nostr = { version = "=0.45.7", features = ["os-rng"] }
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 tungstenite = "=0.28.0"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+sha2 = "=0.10.9"
+tempfile = "=3.23.0"
