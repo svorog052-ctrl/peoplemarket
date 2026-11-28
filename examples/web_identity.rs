@@ -1,6 +1,8 @@
 //! R3G2 isolated web identity experiment; no existing accounts or private keys.
 use nostr::prelude::*;
-use peoplemarket_core::{validate_received_json, BlobId, PersistentCatalog, PortableAuth};
+use peoplemarket_core::{
+    validate_received_json, BlobId, PersistentCatalog, PortableAuth, StoreOutcome,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -222,7 +224,7 @@ impl Lab {
                 out.set("pm_web_session", &id, 1800);
                 out
             }
-            "/api/logout" | "/api/publish" => {
+            "/api/logout" | "/api/publish" | "/api/edit" | "/api/delete" => {
                 let Some(s) = session else {
                     return Reply::err(401, "login required");
                 };
@@ -239,6 +241,81 @@ impl Lab {
                     let mut out = Reply::json(200, json!({"ok":true}));
                     out.set("pm_web_session", "", 0);
                     return out;
+                }
+                if matches!(r.url(), "/api/edit" | "/api/delete") {
+                    let Some(raw) = v.get("event").and_then(Value::as_str).filter(|s| {
+                        s.len() <= 65536 && v.as_object().is_some_and(|o| o.len() == 3)
+                    }) else {
+                        return Reply::err(400, "event");
+                    };
+                    let Some(base) = v
+                        .get("base")
+                        .and_then(Value::as_str)
+                        .filter(|id| BlobId::parse(id).is_ok())
+                    else {
+                        return Reply::err(400, "base");
+                    };
+                    let Ok(e) = Event::from_json(raw) else {
+                        return Reply::err(422, "event");
+                    };
+                    if e.pubkey != s.author {
+                        return Reply::err(403, "author");
+                    }
+                    if e.verify().is_err() {
+                        return Reply::err(422, "signature");
+                    }
+                    let old = match self.db.active_by_id(base) {
+                        Ok(Some(e)) => e,
+                        Ok(None) => return Reply::err(409, "stale revision"),
+                        Err(_) => return Reply::err(503, "catalog"),
+                    };
+                    if old.pubkey != s.author {
+                        return Reply::err(403, "owner");
+                    }
+                    let Ok(old_v) = validate_received_json(&old.as_json(), now) else {
+                        return Reply::err(503, "catalog");
+                    };
+                    if e.created_at <= old.created_at
+                        || e.created_at.as_secs() > now.saturating_add(300)
+                    {
+                        return Reply::err(409, "revision time");
+                    }
+                    if r.url() == "/api/edit" {
+                        let Ok(new) = validate_received_json(raw, now) else {
+                            return Reply::err(422, "listing");
+                        };
+                        if new.identifier() != old_v.identifier()
+                            || !new.photos().is_empty()
+                            || e.tags.iter().any(|t| {
+                                t.as_slice().first().is_some_and(|s| s == "status")
+                                    && t.as_slice().get(1).is_some_and(|s| s != "active")
+                            })
+                        {
+                            return Reply::err(422, "revision profile");
+                        }
+                    } else {
+                        let address = format!("30402:{}:{}", s.author.to_hex(), old_v.identifier());
+                        if e.kind.as_u16() != 5
+                            || !e.content.is_empty()
+                            || e.tags.len() != 1
+                            || !e
+                                .tags
+                                .iter()
+                                .all(|t| t.as_slice() == ["a", address.as_str()])
+                        {
+                            return Reply::err(422, "deletion profile");
+                        }
+                    }
+                    return match self.db.ingest(raw, now) {
+                        Ok(outcome @ (StoreOutcome::Replaced | StoreOutcome::DeletionRecorded)) => {
+                            Reply::json(
+                                200,
+                                json!({"event":e.id.to_hex(),"outcome":format!("{outcome:?}")}),
+                            )
+                        }
+                        Ok(_) => Reply::err(409, "stale revision"),
+                        Err(_) => Reply::err(422, "store"),
+                    };
                 }
                 let Some(raw) = v
                     .get("event")
@@ -259,11 +336,21 @@ impl Lab {
                 {
                     return Reply::err(403, "author or photos");
                 }
+                match self.db.active_by_address(s.author, e.identifier()) {
+                    Ok(Some(old)) if old.id != e.event().id => {
+                        return Reply::err(409, "use edit with current revision")
+                    }
+                    Ok(_) => {}
+                    Err(_) => return Reply::err(503, "catalog"),
+                }
                 match self.db.public_snapshot() {
                     Ok(events) if events.len() < 128 => {}
                     _ => return Reply::err(429, "lab catalog limit"),
                 }
                 match self.db.ingest(raw, now) {
+                    Ok(StoreOutcome::Stale | StoreOutcome::Deleted) => {
+                        Reply::err(409, "obsolete event")
+                    }
                     Ok(outcome) => Reply::json(
                         200,
                         json!({"event":e.event().id.to_hex(),"outcome":format!("{outcome:?}")}),

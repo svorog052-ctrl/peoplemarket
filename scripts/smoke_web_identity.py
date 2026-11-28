@@ -93,7 +93,28 @@ with tempfile.TemporaryDirectory() as tmp:
         assert req("/api/login",{"proof":oldproof},oldchallenge)[0]==403
         new,_,_=login(a,alice["author"])
         assert js(req("/api/me",cookie=new))["listings"]==[alice["listing"]]
+        a.stdin.write(json.dumps({"fixture_lifecycle":True})+"\n");a.stdin.flush()
+        lifecycle=json.loads(a.stdout.readline())
+        edit=lifecycle["edit"]; deletion=lifecycle["deletion"]
+        old_id=json.loads(alice["listing"])["id"];new_id=json.loads(edit)["id"]
+        me=js(req("/api/me",cookie=new));csrf=me["csrf"]
+        bob_new,_,_=login(b,bob["author"])
+        bob_csrf=js(req("/api/me",cookie=bob_new))["csrf"]
+        assert req("/api/edit",{"csrf":bob_csrf,"base":old_id,"event":edit},bob_new)[0]==403
+        assert req("/api/publish",{"csrf":csrf,"event":edit},new)[0]==409
+        assert req("/api/edit",{"csrf":csrf,"base":old_id,"event":edit},new)[0]==200
+        assert js(req("/api/me",cookie=new))["listings"]==[edit]
+        assert req("/api/edit",{"csrf":csrf,"base":old_id,"event":edit},new)[0]==409
+        assert req("/api/delete",{"csrf":bob_csrf,"base":new_id,"event":deletion},bob_new)[0]==403
+        assert req("/api/delete",{"csrf":"invalid","base":new_id,"event":deletion},new)[0]==403
+        assert req("/api/delete",{"csrf":csrf,"base":new_id,"event":edit},new)[0]==409
+        assert req("/api/delete",{"csrf":csrf,"base":new_id,"event":deletion},new)[0]==200
+        assert js(req("/api/me",cookie=new))["listings"]==[]
+        assert req("/api/publish",{"csrf":csrf,"event":edit},new)[0]==409
+        stop(server);server=start(root)
+        new,_,_=login(a,alice["author"])
+        assert js(req("/api/me",cookie=new))["listings"]==[]
         assert req("/seller")[0]==404 and req("/replication/v1/catalog")[0]==404
         for p in (a,b):p.stdin.close();assert p.wait(timeout=10)==0
     finally:stop(a);stop(b);stop(server)
-print("R3G2 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, logout, restart.")
+print("R3H1 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, revision conflicts, signed deletion, stale replay, logout, restart.")

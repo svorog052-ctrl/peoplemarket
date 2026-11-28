@@ -265,6 +265,35 @@ fn client(vault: Option<&Path>, create: bool) -> Result<()> {
             return Err("input limit".into());
         }
         let v: Value = serde_json::from_str(&line)?;
+        if v.get("fixture_lifecycle").and_then(Value::as_bool) == Some(true) && vault.is_none() {
+            let at = listing.created_at.as_secs() + 1;
+            let tags = listing
+                .tags
+                .iter()
+                .map(|t| {
+                    if t.as_slice().first().is_some_and(|s| s == "title") {
+                        Tag::parse(["title", "Synthetic revised listing"]).unwrap()
+                    } else {
+                        t.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            let edit = EventBuilder::new(Kind::from(30402u16), listing.content.clone())
+                .tags(tags)
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize(&keys)?;
+            let address = format!("30402:{}:portable-synthetic", keys.public_key().to_hex());
+            let deletion = EventBuilder::new(Kind::from(5u16), "")
+                .tags([Tag::parse(["a", address.as_str()])?])
+                .custom_created_at(Timestamp::from_secs(at + 1))
+                .finalize(&keys)?;
+            println!(
+                "{}",
+                json!({"edit":edit.as_json(),"deletion":deletion.as_json()})
+            );
+            io::stdout().flush()?;
+            continue;
+        }
         let c = parse_challenge(&v)?;
         if c.target.is_some_and(|id| id != listing.id) {
             return Err("unexpected target".into());

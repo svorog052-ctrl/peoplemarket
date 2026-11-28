@@ -2,13 +2,28 @@
 const el=id=>document.getElementById(id);
 let session=null;
 let busy=false;
+let editing=null;
 function status(s){el("status").textContent=s;}
 async function api(path,data){
  const response=await fetch(path,{method:data===undefined?"GET":"POST",credentials:"same-origin",cache:"no-store",headers:data===undefined?{}:{"Content-Type":"application/json"},body:data===undefined?undefined:JSON.stringify(data)});
  if(!response.ok)throw new Error("HTTP "+response.status);
  return response.json();
 }
+function tag(event,name,index=1){return event.tags.find(t=>t[0]===name)?.[index]||"";}
+function resetForm(){
+ editing=null;el("publish").reset();el("form-heading").textContent="Новое тестовое объявление";
+ el("submit-label").textContent="Подписать и опубликовать тест";el("cancel-edit").hidden=true;
+}
+function beginEdit(event){
+ if(busy||!session)return;
+ if(tag(event,"price",2)!=="RUB"||!/^\d{1,12}$/.test(tag(event,"price"))){status("Этот формат цены пока не поддерживается редактором.");return;}
+ editing=event;el("title").value=tag(event,"title");el("city").value=tag(event,"location");
+ el("price").value=tag(event,"price");el("description").value=event.content;
+ el("form-heading").textContent="Редактирование объявления";el("submit-label").textContent="Подписать изменения";el("cancel-edit").hidden=false;
+ el("title").focus();
+}
 function render(s){
+ if(!s)resetForm();
  session=s;el("desk").hidden=!s;el("logout").hidden=!s;el("login").hidden=!!s;
  el("author").textContent=s?s.author:"";
  el("list").replaceChildren();
@@ -18,7 +33,17 @@ function render(s){
   const article=document.createElement("article");
   const heading=document.createElement("strong");heading.textContent=title;
   const desc=document.createElement("p");desc.textContent=event.content;
-  article.append(heading,desc);el("list").append(article);
+  const edit=document.createElement("button");edit.type="button";edit.textContent="Редактировать";edit.addEventListener("click",()=>beginEdit(event));
+  const remove=document.createElement("button");remove.type="button";remove.textContent="Удалить";remove.className="danger";
+  remove.addEventListener("click",()=>action(async()=>{
+   if(!session||!confirm("Подписать удаление этого объявления?"))return;
+   const n=signer();if(await n.getPublicKey()!==session.author)throw new Error("Выберите тот же ключ");
+   const signed=await n.signEvent({kind:5,created_at:Math.max(Math.floor(Date.now()/1000),event.created_at+1),tags:[["a","30402:"+session.author+":"+tag(event,"d")]],content:""});
+   await api("/api/delete",{csrf:session.csrf,base:event.id,event:JSON.stringify(signed)});
+   resetForm();await refresh();status("Подписанное удаление принято");
+  }));
+  const controls=document.createElement("div");controls.className="controls";controls.append(edit,remove);
+  article.append(heading,desc,controls);el("list").append(article);
  }
 }
 async function refresh(){try{render(await api("/api/me"));}catch{render(null);}}
@@ -33,14 +58,19 @@ el("login").addEventListener("click",()=>action(async()=>{
  await api("/api/login",{proof:JSON.stringify(proof)});await refresh();status(session?"Вход подтверждён":"Вход не подтверждён");
 }));
 el("logout").addEventListener("click",()=>action(async()=>{if(!session)return;await api("/api/logout",{csrf:session.csrf});render(null);status("Вы вышли");}));
+el("cancel-edit").addEventListener("click",()=>{if(!busy)resetForm();});
 el("publish").addEventListener("submit",e=>{e.preventDefault();action(async()=>{
  if(!session)return;
  const n=signer();if(await n.getPublicKey()!==session.author)throw new Error("Выберите тот же ключ");
  const title=el("title").value.trim(),city=el("city").value.trim(),price=el("price").value,description=el("description").value;
  if(!title||!city||!/^\d{1,12}$/.test(price))throw new Error("Проверьте поля");
- const draft={kind:30402,created_at:Math.floor(Date.now()/1000),tags:[["d",crypto.randomUUID()],["title",title],["location",city],["price",price,"RUB"],["status","active"]],content:description};
+ const previous=editing;
+ const tags=previous?previous.tags.filter(t=>!["title","location","price","status"].includes(t[0])):[["d",crypto.randomUUID()]];
+ tags.push(["title",title],["location",city],["price",price,"RUB"],["status","active"]);
+ const draft={kind:30402,created_at:Math.max(Math.floor(Date.now()/1000),previous?previous.created_at+1:0),tags,content:description};
  const signed=await n.signEvent(draft);
- await api("/api/publish",{csrf:session.csrf,event:JSON.stringify(signed)});
- await refresh();status("Тестовое объявление подписано и принято");el("publish").reset();
+ if(previous)await api("/api/edit",{csrf:session.csrf,base:previous.id,event:JSON.stringify(signed)});
+ else await api("/api/publish",{csrf:session.csrf,event:JSON.stringify(signed)});
+ resetForm();await refresh();status(previous?"Подписанные изменения приняты":"Тестовое объявление подписано и принято");
 });});
 refresh();
