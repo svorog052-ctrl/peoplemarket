@@ -326,7 +326,7 @@ impl<'a> CatalogWeb<'a> {
         }
         let html=format!("<a class=\"back\" href=\"/\">← Все объявления</a><section class=\"detail\"><div class=\"gallery\">{photos}</div><div><h1>{title}</h1><strong class=\"price\">{} {}</strong><p>{}</p><p class=\"notice\">{category}</p><p class=\"description\">{}</p><p class=\"trust\">Криптографическая подпись проверена. Личность и товар не проверены.</p></div></section>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)),escape(&e.content));
         let html = if self.favorites {
-            format!("{html}<p><a class=\"seller-nav\" href=\"/seller/favorite/{id}\">В избранное</a> · <a href=\"/seller/favorites\">Моё избранное</a></p>")
+            format!("{html}<p><a class=\"seller-nav\" href=\"/seller/favorite/{id}\">В избранное</a> · <a class=\"seller-nav\" href=\"/seller/contact/{id}\">Написать продавцу</a> · <a href=\"/seller/favorites\">Моё избранное</a></p>")
         } else {
             html
         };

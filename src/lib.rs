@@ -137,3 +137,6 @@ pub use seller::{SellerDesk, SellerError};
 
 mod filter;
 pub use filter::{CatalogFilter, Category, SortOrder};
+
+mod chat;
+pub use chat::validate_chat_text;

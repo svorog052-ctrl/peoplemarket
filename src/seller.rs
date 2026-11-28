@@ -44,8 +44,8 @@ fn tag<'a>(e: &'a Event, name: &str, index: usize) -> &'a str {
         .map(String::as_str)
         .unwrap_or("")
 }
-fn refs(p: Option<&PhotoManifest>) -> Vec<PhotoRef> {
-    p.into_iter()
+fn refs(p: &[PhotoManifest]) -> Vec<PhotoRef> {
+    p.iter()
         .map(|p| PhotoRef {
             main: p.main.clone(),
             thumbnail: p.thumbnail.clone(),
@@ -95,6 +95,9 @@ impl SellerDesk {
     /// Restore a desk from a caller-owned key. This does not persist the secret.
     pub fn from_keys(keys: Keys) -> Self {
         Self { keys, created: 0 }
+    }
+    pub(crate) fn chat_keys(&self) -> &Keys {
+        &self.keys
     }
     pub fn author(&self) -> PublicKey {
         self.keys.public_key()
@@ -148,8 +151,24 @@ impl SellerDesk {
     pub fn create_categorized(
         &mut self,
         db: &mut PersistentCatalog,
-        mut draft: ListingDraft,
+        draft: ListingDraft,
         photo: Option<&PhotoManifest>,
+        category: crate::Category,
+        now: u64,
+    ) -> Result<Event, SellerError> {
+        self.create_gallery(
+            db,
+            draft,
+            photo.map(std::slice::from_ref).unwrap_or(&[]),
+            category,
+            now,
+        )
+    }
+    pub fn create_gallery(
+        &mut self,
+        db: &mut PersistentCatalog,
+        mut draft: ListingDraft,
+        photo: &[PhotoManifest],
         category: crate::Category,
         now: u64,
     ) -> Result<Event, SellerError> {
@@ -187,8 +206,26 @@ impl SellerDesk {
         &mut self,
         db: &mut PersistentCatalog,
         id: &str,
-        mut draft: ListingDraft,
+        draft: ListingDraft,
         photo: Option<&PhotoManifest>,
+        category: Option<crate::Category>,
+        now: u64,
+    ) -> Result<Event, SellerError> {
+        self.edit_gallery(
+            db,
+            id,
+            draft,
+            photo.map(std::slice::from_ref),
+            category,
+            now,
+        )
+    }
+    pub fn edit_gallery(
+        &mut self,
+        db: &mut PersistentCatalog,
+        id: &str,
+        mut draft: ListingDraft,
+        photo: Option<&[PhotoManifest]>,
         category: Option<crate::Category>,
         now: u64,
     ) -> Result<Event, SellerError> {
@@ -198,7 +235,7 @@ impl SellerDesk {
         }
         draft.id = tag(&old, "d", 1).into();
         let v = validate_received_json(&old.as_json(), now).map_err(|_| SellerError::Invalid)?;
-        let replacement = refs(photo);
+        let replacement = refs(photo.unwrap_or(&[]));
         let photos = if photo.is_some() {
             &replacement[..]
         } else {

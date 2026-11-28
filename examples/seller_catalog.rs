@@ -15,7 +15,7 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-const MAX_FORM: usize = 4 * 1024 * 1024;
+const MAX_FORM: usize = 18 * 1024 * 1024;
 const MAX_PHOTO: usize = 1024 * 1024;
 const MAX_ACCOUNTS: usize = 8;
 const SCRIPT: &str = include_str!("seller.js");
@@ -142,7 +142,7 @@ fn form(e: Option<&Event>, csrf: &str) -> String {
         );
     }
     format!(
-        r#"<section class="seller-panel"><h2>{heading}</h2><form class="listing-form" action="{action}" method="post"><input type="hidden" name="csrf" value="{csrf}"><label>Название<input name="title" maxlength="120" required value="{}"></label><label>Категория<select name="category">{category_options}</select></label><label>Город<input name="city" maxlength="120" required value="{}"></label><div class="form-row"><label>Цена (целое число)<input name="price" type="number" min="0" max="999999999999" step="1" required value="{}"></label><label>Валюта<input name="currency" maxlength="3" pattern="[A-Z]{{3}}" required value="{}"></label></div><label>Описание<textarea name="description" rows="5" maxlength="4000">{}</textarea></label><label>Тестовое фото (необязательно, до 1 МБ)<input type="file" name="picture" accept="image/jpeg,image/png,image/webp"></label><p class="notice">При редактировании без нового фото сохраняется предыдущее.</p><button class="primary" type="submit">Сохранить</button><p role="status" aria-live="polite"></p></form></section>"#,
+        r#"<section class="seller-panel"><h2>{heading}</h2><form class="listing-form" action="{action}" method="post"><input type="hidden" name="csrf" value="{csrf}"><label>Название<input name="title" maxlength="120" required value="{}"></label><label>Категория<select name="category">{category_options}</select></label><label>Город<input name="city" maxlength="120" required value="{}"></label><div class="form-row"><label>Цена (целое число)<input name="price" type="number" min="0" max="999999999999" step="1" required value="{}"></label><label>Валюта<input name="currency" maxlength="3" pattern="[A-Z]{{3}}" required value="{}"></label></div><label>Описание<textarea name="description" rows="5" maxlength="4000">{}</textarea></label><label>Тестовые фото (до 8, по 1 МБ, всего 4 МБ)<input type="file" name="picture" multiple accept="image/jpeg,image/png,image/webp"></label><p class="notice">Без новых фото сохраняется прежняя галерея. Выбранные фото полностью заменяют прежнюю галерею.</p><button class="primary" type="submit">Сохранить</button><p role="status" aria-live="polite"></p></form></section>"#,
         esc(title),
         esc(city),
         esc(price),
@@ -254,6 +254,7 @@ fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
                 | "picture"
                 | "recovery"
                 | "category"
+                | "message"
         ) || map.insert(k, v).is_some()
         {
             return None;
@@ -331,6 +332,9 @@ impl Lab {
             && !path.starts_with("/seller/edit/")
             && path != "/seller/favorites"
             && !path.starts_with("/seller/favorite/")
+            && path != "/seller/messages"
+            && !path.starts_with("/seller/contact/")
+            && !path.starts_with("/seller/chat/")
         {
             return Reply::web(
                 CatalogWeb::new(&self.db, &self.media, &self.approved)
@@ -342,6 +346,12 @@ impl Lab {
         let session = session_id(req).and_then(|id| self.sessions.get(&id));
         let Some(s) = session else {
             if path != "/seller" {
+                if path == "/seller/messages"
+                    || path.starts_with("/seller/contact/")
+                    || path.starts_with("/seller/chat/")
+                {
+                    return Reply::html(page("<section class=\"seller-panel\"><h1>Сообщения</h1><p>Войдите в постоянный аккаунт.</p><a class=\"seller-nav\" href=\"/seller\">Войти в кабинет</a></section>"));
+                }
                 if path == "/seller/favorites" || path.starts_with("/seller/favorite/") {
                     return Reply::html(page("<section class=\"seller-panel\"><h1>Избранное</h1><p>Войдите в постоянный аккаунт.</p><a class=\"seller-nav\" href=\"/seller\">Войти в кабинет</a></section>"));
                 }
@@ -356,6 +366,84 @@ impl Lab {
                 r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте временный тестовый аккаунт. Он действует только в этом браузере до завершения процесса.</p><form action="/seller/new" method="post"><button class="primary">Создать тестовый аккаунт</button></form></section>"#,
             ));
         };
+        if path == "/seller/messages"
+            || path.starts_with("/seller/contact/")
+            || path.starts_with("/seller/chat/")
+        {
+            let Some(meta) = &self.meta else {
+                return Reply::text(404, "Сообщения доступны в постоянной версии.");
+            };
+            let owner = s.desk.author().to_hex();
+            let mut html=String::from("<section class=\"seller-panel\"><h1>Сообщения</h1><p><a href=\"/seller\">Мой кабинет</a> · <a href=\"/seller/messages\">Все диалоги</a></p><p class=\"notice\">Тестовая переписка. Текст зашифрован на диске, но сервер обрабатывает его в открытом виде. Не отправляйте личные данные.</p>");
+            if let Some(id) = path.strip_prefix("/seller/contact/") {
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                if e.pubkey == s.desk.author() {
+                    return Reply::text(400, "Это ваше объявление.");
+                }
+                match meta.registered(&e.pubkey.to_hex()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Reply::text(404, "У демонстрационного товара нет получателя.")
+                    }
+                    Err(_) => return Reply::text(500, "Аккаунты недоступны."),
+                }
+                let _=write!(html,"<h2>{}</h2><form method=\"post\" class=\"chat-form\" action=\"/seller/contact/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Сообщение<textarea name=\"message\" maxlength=\"1000\" required rows=\"4\"></textarea></label><button class=\"primary\">Отправить</button></form>",esc(tag(&e,"title",1)),s.csrf);
+            } else if let Some(id) = path.strip_prefix("/seller/chat/") {
+                let Ok(id) = id.parse::<i64>() else {
+                    return Reply::text(404, "Диалог недоступен.");
+                };
+                let thread = match meta.thread(&owner, id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => return Reply::text(404, "Диалог недоступен."),
+                    Err(_) => return Reply::text(500, "Сообщения недоступны."),
+                };
+                let messages = match meta.messages(&s.desk, id) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => return Reply::text(404, "Диалог недоступен."),
+                    Err(_) => return Reply::text(500, "Ошибка проверки сообщений."),
+                };
+                let _ = write!(
+                    html,
+                    "<h2>Диалог №{id}</h2><p>Непрочитанных: {}</p><div class=\"chat-messages\">",
+                    thread.unread
+                );
+                for (mine, text) in messages {
+                    let _ = write!(
+                        html,
+                        "<article class=\"chat-bubble {}\"><small>{}</small><p>{}</p></article>",
+                        if mine { "mine" } else { "theirs" },
+                        if mine { "Вы" } else { "Собеседник" },
+                        esc(&text)
+                    );
+                }
+                html.push_str("</div>");
+                let _=write!(html,"<form method=\"post\" action=\"/seller/read/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Отметить прочитанным</button></form><form method=\"post\" class=\"chat-form\" action=\"/seller/chat/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Ответ<textarea name=\"message\" maxlength=\"1000\" required rows=\"4\"></textarea></label><button class=\"primary\">Отправить</button></form>",s.csrf,s.csrf);
+            } else {
+                let threads = match meta.threads(&owner) {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Диалоги недоступны."),
+                };
+                if threads.is_empty() {
+                    html.push_str(
+                        "<p>Нет сообщений. Откройте объявление другого тестового аккаунта.</p>",
+                    );
+                }
+                for t in threads {
+                    let title = PublicKey::parse(&t.seller)
+                        .ok()
+                        .and_then(|k| self.db.active_by_address(k, &t.ident).ok().flatten())
+                        .map(|e| esc(tag(&e, "title", 1)))
+                        .unwrap_or_else(|| "Объявление недоступно".into());
+                    let _=write!(html,"<article class=\"seller-item\"><a href=\"/seller/chat/{}\">{title} · Диалог №{}</a><span>Новых: {}</span></article>",t.id,t.id,t.unread);
+                }
+            }
+            html.push_str("</section>");
+            return Reply::html(page(&html));
+        }
         if path == "/seller/favorites" || path.starts_with("/seller/favorite/") {
             let Some(meta) = &self.meta else {
                 return Reply::text(404, "Избранное доступно в постоянной версии.");
@@ -415,7 +503,15 @@ impl Lab {
             Err(e) => return seller_error(e),
         };
         let mut html=format!("<section class=\"seller-panel\"><h1>Мои объявления</h1><p class=\"notice\">Тестовый ключ: {}…</p><form action=\"/seller/logout\" method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Завершить тестовую сессию</button></form>",&s.desk.author().to_hex()[..12],s.csrf);
-        if self.meta.is_some() {
+        if let Some(meta) = &self.meta {
+            let unread = match meta.unread(&s.desk.author().to_hex()) {
+                Ok(n) => n,
+                Err(_) => return Reply::text(500, "Сообщения недоступны."),
+            };
+            let _ = write!(
+                html,
+                "<p><a class=\"seller-nav\" href=\"/seller/messages\">Сообщения ({unread})</a></p>"
+            );
             html.push_str(
                 "<p><a class=\"seller-nav\" href=\"/seller/favorites\">Моё избранное</a></p>",
             );
@@ -533,6 +629,68 @@ impl Lab {
                 "pm_seller_v2=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
             ));
         }
+        if path.starts_with("/seller/contact/")
+            || path.starts_with("/seller/chat/")
+            || path.starts_with("/seller/read/")
+        {
+            let Some(meta) = self.meta.as_mut() else {
+                return Reply::text(404, "Сообщения недоступны.");
+            };
+            let owner = s.desk.author().to_hex();
+            if let Some(id) = path.strip_prefix("/seller/read/") {
+                if f.len() != 1 {
+                    return Reply::text(400, "Некорректная форма.");
+                }
+                let Ok(id) = id.parse::<i64>() else {
+                    return Reply::text(404, "Диалог недоступен.");
+                };
+                return match meta.mark_read(&owner, id) {
+                    Ok(true) => {
+                        let mut r = Reply::redirect(None);
+                        r.location = Some("/seller/messages");
+                        r
+                    }
+                    Ok(false) => Reply::text(404, "Диалог недоступен."),
+                    Err(_) => Reply::text(500, "Ошибка хранения."),
+                };
+            }
+            let Some(text) = f
+                .get("message")
+                .filter(|v| peoplemarket_core::validate_chat_text(v))
+            else {
+                return Reply::text(400, "Введите сообщение до 1000 символов.");
+            };
+            if f.len() != 2 {
+                return Reply::text(400, "Некорректная форма.");
+            }
+            let sent = if let Some(id) = path.strip_prefix("/seller/contact/") {
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                meta.start_chat(&s.desk, e.pubkey, tag(&e, "d", 1), text, now())
+                    .map(|v| v.is_some())
+            } else {
+                let Ok(id) = path
+                    .strip_prefix("/seller/chat/")
+                    .unwrap_or("")
+                    .parse::<i64>()
+                else {
+                    return Reply::text(404, "Диалог недоступен.");
+                };
+                meta.reply_chat(&s.desk, id, text, now())
+            };
+            return match sent {
+                Ok(true) => {
+                    let mut r = Reply::redirect(None);
+                    r.location = Some("/seller/messages");
+                    r
+                }
+                Ok(false) => Reply::text(404, "Диалог недоступен или достигнут лимит."),
+                Err(_) => Reply::text(500, "Не удалось сохранить сообщение."),
+            };
+        }
         if path.starts_with("/seller/favorite/") || path.starts_with("/seller/unfavorite/") {
             if f.len() != 1 {
                 return Reply::text(400, "Некорректная форма.");
@@ -614,51 +772,78 @@ impl Lab {
         if f.get("picture").is_some_and(|v| !v.is_empty()) {
             return Reply::text(400, "Для фото включите JavaScript.");
         }
-        let prepared = if let Some(encoded) = f.get("photo").filter(|v| !v.is_empty()) {
-            if self.uploads >= 24 || encoded.len() > MAX_PHOTO.div_ceil(3) * 4 {
+        let mut prepared = Vec::new();
+        if let Some(encoded) = f.get("photo").filter(|v| !v.is_empty()) {
+            let pieces: Vec<_> = encoded.split(',').take(9).collect();
+            if pieces.len() > 8
+                || pieces
+                    .iter()
+                    .any(|p| p.is_empty() || p.len() > MAX_PHOTO.div_ceil(3) * 4)
+            {
+                return Reply::text(400, "До восьми фото, не больше 1 МБ каждое.");
+            }
+            if self.uploads + pieces.len() > 24 {
                 return Reply::text(429, "Лимит тестовых фото.");
             }
-            self.uploads += 1;
-            let Ok(bytes) = STANDARD.decode(encoded) else {
-                return Reply::text(400, "Некорректное фото.");
-            };
-            if bytes.len() > MAX_PHOTO {
-                return Reply::text(400, "Фото больше 1 МБ.");
-            }
-            match prepare_photo(&bytes) {
-                Ok(p) => Some(p),
-                Err(_) => return Reply::text(400, "Не удалось обработать фото."),
-            }
-        } else {
-            None
-        };
-        let manifest = match &prepared {
-            Some(p) => match self.media.store_photo(p) {
-                Ok(m) => Some(m),
-                Err(_) => return Reply::text(500, "Хранилище фото недоступно."),
-            },
-            None => None,
-        };
-        if let (Some(meta), Some(manifest)) = (&mut self.meta, &manifest) {
-            if meta.record_photo(manifest).is_err() {
-                return Reply::text(500, "Не удалось сохранить разрешение фото.");
+            self.uploads += pieces.len();
+            let mut total = 0;
+            let mut seen = std::collections::HashSet::new();
+            for piece in pieces {
+                let Ok(bytes) = STANDARD.decode(piece) else {
+                    return Reply::text(400, "Некорректное фото.");
+                };
+                total += bytes.len();
+                if bytes.len() > MAX_PHOTO || total > 4 * MAX_PHOTO {
+                    return Reply::text(400, "Галерея больше 4 МБ.");
+                }
+                let p = match prepare_photo(&bytes) {
+                    Ok(p) => p,
+                    Err(_) => return Reply::text(400, "Не удалось обработать фото."),
+                };
+                if !seen.insert(p.manifest().main.clone()) {
+                    return Reply::text(400, "Уберите повторяющиеся фото.");
+                }
+                prepared.push(p);
             }
         }
+        let mut manifests = Vec::new();
+        for p in &prepared {
+            let m = match self.media.store_photo(p) {
+                Ok(m) => m,
+                Err(_) => return Reply::text(500, "Хранилище фото недоступно."),
+            };
+            if let Some(meta) = &mut self.meta {
+                if meta.record_photo(&m).is_err() {
+                    return Reply::text(500, "Не удалось сохранить разрешение фото.");
+                }
+            }
+            manifests.push(m);
+        }
         let r = if let Some(id) = edit {
-            s.desk
-                .edit_categorized(&mut self.db, id, d, manifest.as_ref(), category, now())
+            s.desk.edit_gallery(
+                &mut self.db,
+                id,
+                d,
+                if manifests.is_empty() {
+                    None
+                } else {
+                    Some(manifests.as_slice())
+                },
+                category,
+                now(),
+            )
         } else {
-            s.desk.create_categorized(
+            s.desk.create_gallery(
                 &mut self.db,
                 d,
-                manifest.as_ref(),
+                &manifests,
                 category.unwrap_or_default(),
                 now(),
             )
         };
         match r {
             Ok(_) => {
-                if let Some(p) = prepared {
+                for p in prepared {
                     self.approved.approve(&p);
                 }
                 self.mutations += 1;

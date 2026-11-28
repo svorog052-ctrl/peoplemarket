@@ -52,10 +52,10 @@ def login(key):
     assert status==303,"recovery failed"
     return h["Set-Cookie"].split(";")[0]
 
-def png():
+def png(color=(20,100,130)):
     def chunk(t,data):
         return struct.pack(">I",len(data))+t+data+struct.pack(">I",zlib.crc32(t+data)&0xffffffff)
-    return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",8,8,8,2,0,0,0))+chunk(b"IDAT",zlib.compress((b"\x00"+bytes([20,100,130])*8)*8))+chunk(b"IEND",b"")
+    return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",8,8,8,2,0,0,0))+chunk(b"IDAT",zlib.compress((b"\x00"+bytes(color)*8)*8))+chunk(b"IEND",b"")
 
 def start(root):
     p=subprocess.Popen([str(exe),str(port),"--persistent"],cwd=root,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -79,11 +79,14 @@ with tempfile.TemporaryDirectory() as root:
     try:
         cookie,key=account()
         csrf=csrf_for(cookie)
-        data={"csrf":csrf,"title":"Persistent bicycle","city":"Test city","price":"1200","currency":"RUB","category":"sport","description":"Synthetic only","photo":base64.b64encode(png()).decode()}
+        data={"csrf":csrf,"title":"Persistent bicycle","city":"Test city","price":"1200","currency":"RUB","category":"sport","description":"Synthetic only","photo":",".join(base64.b64encode(png((i*25,100,130))).decode() for i in range(8))}
+        assert request("/seller/create",{**data,"photo":data["photo"]+","+base64.b64encode(png()).decode()},cookie)[0]==400
+        assert request("/seller/create",{**data,"photo":",".join([base64.b64encode(png()).decode()]*2)},cookie)[0]==400
         assert request("/seller/create",data,cookie)[0]==303
         _,_,body=request("/seller",cookie=cookie)
         id=re.search(rb'/seller/edit/([0-9a-f]{64})',body).group(1).decode()
         _,_,detail=request("/listing/"+id)
+        assert len(re.findall(rb'src="/media/[0-9a-f]{64}/[0-9a-f]{64}"',detail))==8
         photo_url=re.search(rb'src="(/media/[0-9a-f]{64}/[0-9a-f]{64})"',detail).group(1).decode()
         status,_,photo=request(photo_url)
         assert status==200 and photo[:2]==b"\xff\xd8"
@@ -102,7 +105,7 @@ with tempfile.TemporaryDirectory() as root:
     dbroot=Path(root)/"target/persistent-lab"
     with closing(sqlite3.connect(dbroot/"meta.db")) as db:
         assert db.execute("SELECT count(*) FROM accounts").fetchone()[0]==1
-        assert db.execute("SELECT count(*) FROM approvals").fetchone()[0]==1
+        assert db.execute("SELECT count(*) FROM approvals").fetchone()[0]==8
         assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
     for path in dbroot.rglob("*"):
         if path.is_file(): assert key.encode() not in path.read_bytes(),"secret persisted"
@@ -116,8 +119,23 @@ with tempfile.TemporaryDirectory() as root:
         assert request("/seller/edit/"+id,cookie=other)[0]==404
         assert b'Persistent bicycle' not in request("/seller/favorites",cookie=other)[2]
         assert request("/seller/unfavorite/"+favorite_id,{"csrf":csrf_for(other)},other)[0]==409
+        message="Synthetic encrypted chat marker <script>test</script>"
+        assert request("/seller/contact/"+id,{"csrf":"invalid","message":message},other)[0]==403
+        assert request("/seller/contact/"+id,{"csrf":csrf_for(other),"message":message},other)[0]==303
+        buyer_inbox=request("/seller/messages",cookie=other)[2]
+        chat_id=re.search(rb'/seller/chat/([0-9]+)',buyer_inbox).group(1).decode()
+        assert b'Synthetic encrypted chat marker &lt;script&gt;' in request("/seller/chat/"+chat_id,cookie=other)[2]
+        stranger,strangerkey=account()
+        assert request("/seller/chat/"+chat_id,cookie=stranger)[0]==404
+        assert request("/seller/chat/"+chat_id,{"csrf":csrf_for(stranger),"message":"Unauthorized"},stranger)[0]==404
+        assert request("/seller/read/"+chat_id,{"csrf":csrf_for(stranger)},stranger)[0]==404
         recovered=login(key)
         assert request("/seller/edit/"+id,cookie=recovered)[0]==200
+        assert b'/seller/chat/'+chat_id.encode() in request("/seller/messages",cookie=recovered)[2]
+        assert b'Synthetic encrypted chat marker &lt;script&gt;' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
+        assert b'Synthetic encrypted chat marker' not in request("/")[2]
+        assert request("/seller/read/"+chat_id,{"csrf":csrf_for(recovered)},recovered)[0]==303
+        assert request("/seller/chat/"+chat_id,{"csrf":csrf_for(recovered),"message":"Synthetic reply marker"},recovered)[0]==303
         csrf=csrf_for(recovered)
         assert b'Persistent bicycle' in request("/seller/favorites",cookie=recovered)[2]
         data.update({"csrf":csrf,"price":"1250"})
@@ -127,18 +145,37 @@ with tempfile.TemporaryDirectory() as root:
         assert new_id!=id
         favorites=request("/seller/favorites",cookie=recovered)[2]
         assert new_id.encode() in favorites and b'1250 RUB' in favorites
-        assert request("/seller/delete/"+new_id,{"csrf":csrf},recovered)[0]==303
+        assert len(re.findall(rb'src="/media/[0-9a-f]{64}/[0-9a-f]{64}"',request("/listing/"+new_id)[2]))==8
+        data["photo"]=base64.b64encode(png((11,33,99))).decode()
+        assert request("/seller/edit/"+new_id,data,recovered)[0]==303
+        latest=re.search(rb'/seller/edit/([0-9a-f]{64})',request("/seller",cookie=recovered)[2]).group(1).decode()
+        assert len(re.findall(rb'src="/media/[0-9a-f]{64}/[0-9a-f]{64}"',request("/listing/"+latest)[2]))==1
+        assert request("/listing/"+new_id)[0]==404
+        assert request("/seller/delete/"+latest,{"csrf":csrf},recovered)[0]==303
         assert request("/listing/"+id)[0]==404
         assert request(photo_url)[0]==404
     finally:stop(p)
+    with closing(sqlite3.connect(dbroot/"meta.db")) as db:
+        assert db.execute("SELECT count(*) FROM chat_messages").fetchone()[0]==2
+        assert db.execute("SELECT count(*) FROM chat_messages WHERE is_read=0").fetchone()[0]==1
+        for (cipher,) in db.execute("SELECT event FROM chat_messages"):
+            assert "Synthetic encrypted chat marker" not in cipher and "Synthetic reply marker" not in cipher
+    for path in dbroot.rglob("*"):
+        if path.is_file():
+            assert b"Synthetic encrypted chat marker" not in path.read_bytes()
+            assert b"Synthetic reply marker" not in path.read_bytes()
     p=start(root)
     try:
         assert request("/listing/"+id)[0]==404
         assert request(photo_url)[0]==404
         recovered=login(key)
         assert b'/seller/delete/' not in request("/seller",cookie=recovered)[2]
+        assert b'Synthetic reply marker' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
+        buyer_recovered=login(otherkey)
+        assert b'Synthetic reply marker' in request("/seller/chat/"+chat_id,cookie=buyer_recovered)[2]
+        assert request("/seller/read/"+chat_id,{"csrf":csrf_for(buyer_recovered)},buyer_recovered)[0]==303
         assert b'/seller/unfavorite/' in request("/seller/favorites",cookie=recovered)[2]
         assert request("/seller/unfavorite/"+favorite_id,{"csrf":csrf_for(recovered)},recovered)[0]==303
         assert b'/seller/unfavorite/' not in request("/seller/favorites",cookie=recovered)[2]
     finally:stop(p)
-print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, filters, favorites, owner isolation, no persisted secret.")
+print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, filters, favorites, gallery, signed encrypted chat, owner isolation, no persisted secret.")
