@@ -143,3 +143,6 @@ pub use chat::validate_chat_text;
 
 mod trust;
 pub use trust::verify_test_trade;
+
+mod federation;
+pub use federation::FederationCatalog;

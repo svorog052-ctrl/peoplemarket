@@ -21,3 +21,6 @@ jobs:
 
       - run: cargo +stable build --locked --example replica_catalog
       - run: python scripts/smoke_replica.py
+
+      - run: cargo +stable build --locked --example federation_node
+      - run: python scripts/smoke_federation.py
