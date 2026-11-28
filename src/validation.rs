@@ -34,17 +34,50 @@ impl std::error::Error for ValidationError {}
 pub struct ValidatedListing {
     event: Event,
     identifier: String,
+    photos: Vec<PhotoRef>,
 }
 
 impl ValidatedListing {
     pub fn event(&self) -> &Event {
         &self.event
     }
+    pub fn photos(&self) -> &[PhotoRef] {
+        &self.photos
+    }
     pub fn identifier(&self) -> &str {
         &self.identifier
     }
 }
 
+/// A PeopleMarket experimental signed media tag: ["pm-photo", main SHA-256, thumbnail SHA-256].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoRef {
+    pub main: crate::BlobId,
+    pub thumbnail: crate::BlobId,
+}
+
+fn parse_photos(event: &Event) -> Result<Vec<PhotoRef>, ValidationError> {
+    let mut photos = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for t in event.tags.iter() {
+        let p = t.as_slice();
+        if p.first().is_none_or(|v| v != "pm-photo") {
+            continue;
+        }
+        if p.len() != 3 || photos.len() >= 8 {
+            return Err(ValidationError::InvalidField("pm-photo"));
+        }
+        let main =
+            crate::BlobId::parse(&p[1]).map_err(|_| ValidationError::InvalidField("pm-photo"))?;
+        let thumbnail =
+            crate::BlobId::parse(&p[2]).map_err(|_| ValidationError::InvalidField("pm-photo"))?;
+        if !seen.insert(main.clone()) {
+            return Err(ValidationError::DuplicateField("pm-photo"));
+        }
+        photos.push(PhotoRef { main, thumbnail });
+    }
+    Ok(photos)
+}
 fn prohibited_char(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -175,5 +208,10 @@ pub fn validate_received_json(
 
     event.verify().map_err(|_| BadSignature)?;
     let identifier = identifier[1].clone();
-    Ok(ValidatedListing { event, identifier })
+    let photos = parse_photos(&event)?;
+    Ok(ValidatedListing {
+        event,
+        identifier,
+        photos,
+    })
 }

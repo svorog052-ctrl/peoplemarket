@@ -351,6 +351,44 @@ impl PersistentCatalog {
         }
         Ok(result)
     }
+    /// Recent active listings only; bounded, with signed-event verification.
+    pub fn active_list(&self, limit: usize) -> Result<Vec<Event>, StoreError> {
+        if limit == 0 || limit > 100 {
+            return Err(StoreError::InvalidSearch);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT json FROM heads WHERE active=1 ORDER BY created DESC,event_id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let e = Event::from_json(row?).map_err(|_| StoreError::Schema)?;
+            e.verify().map_err(|_| StoreError::Schema)?;
+            out.push(e);
+        }
+        Ok(out)
+    }
+    pub fn active_by_id(&self, id: &str) -> Result<Option<Event>, StoreError> {
+        if !hex_id(id) {
+            return Ok(None);
+        }
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM heads WHERE event_id=?1 AND active=1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(json) => {
+                let e = Event::from_json(json).map_err(|_| StoreError::Schema)?;
+                e.verify().map_err(|_| StoreError::Schema)?;
+                Ok(Some(e))
+            }
+            None => Ok(None),
+        }
+    }
     /// Literal token search, not arbitrary FTS query syntax. Returns active signed claims only.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Event>, StoreError> {
         if query.len() > 256 || limit == 0 || limit > 100 {

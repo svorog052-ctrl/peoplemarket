@@ -14,3 +14,5 @@ tungstenite = "=0.28.0"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
 sha2 = "=0.10.9"
 tempfile = "=3.23.0"
+
+tiny_http = "=0.12.0"

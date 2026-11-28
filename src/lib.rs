@@ -5,7 +5,9 @@ use std::error::Error;
 mod catalog;
 mod validation;
 pub use catalog::{Catalog, InsertOutcome};
-pub use validation::{validate_received_json, ValidatedListing, ValidationError, MAX_EVENT_BYTES};
+pub use validation::{
+    validate_received_json, PhotoRef, ValidatedListing, ValidationError, MAX_EVENT_BYTES,
+};
 
 #[derive(Clone, Debug)]
 pub struct ListingDraft {
@@ -19,6 +21,16 @@ pub struct ListingDraft {
 
 impl ListingDraft {
     pub fn sign(&self, keys: &Keys) -> Result<Event, Box<dyn Error>> {
+        self.sign_with_photos(keys, &[])
+    }
+    pub fn sign_with_photos(
+        &self,
+        keys: &Keys,
+        photos: &[PhotoManifest],
+    ) -> Result<Event, Box<dyn Error>> {
+        if photos.len() > 8 {
+            return Err("too many photos".into());
+        }
         if self.id.is_empty()
             || self.id.len() > 128
             || !self
@@ -39,13 +51,20 @@ impl ListingDraft {
             return Err("invalid currency code format".into());
         }
         let price = self.price.to_string();
-        let tags = [
+        let mut tags = vec![
             Tag::parse(["d", self.id.as_str()])?,
             Tag::parse(["title", self.title.as_str()])?,
             Tag::parse(["location", self.city.as_str()])?,
             Tag::parse(["price", price.as_str(), self.currency.as_str()])?,
             Tag::parse(["status", "active"])?,
         ];
+        for p in photos {
+            tags.push(Tag::parse([
+                "pm-photo",
+                p.main.as_str(),
+                p.thumbnail.as_str(),
+            ])?);
+        }
         let event = EventBuilder::new(Kind::from(30402u16), self.description.clone())
             .tags(tags)
             .finalize(keys)?;
@@ -109,3 +128,6 @@ pub use sync::{pull_peer, PullReport};
 
 mod media;
 pub use media::{prepare_photo, BlobId, MediaError, MirroredMedia, PhotoManifest, PreparedPhoto};
+
+mod web;
+pub use web::{ApprovedPhotos, CatalogWeb, WebResponse};

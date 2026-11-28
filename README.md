@@ -4,7 +4,7 @@ An open, decentralized marketplace protocol. Free listings, fair discovery, user
 
 Открытый протокол объявлений. Публикация, поиск и обычное общение бесплатны. Платное продвижение в органической выдаче запрещено. Официальные Telegram/MAX-боты и коммерческие приложения могут финансировать инфраструктуру прозрачной рекламой и дополнительными услугами.
 
-**Status: R1C laboratory core: signed ingress, persistent SQLite FTS5 catalog, author-scoped deletion, and bounded loopback WebSocket snapshot and resumable page sync experiment, and verified two-copy local photo staging. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [media evidence](docs/R1C_MEDIA_EVIDENCE.md), [sync evidence](docs/R1B_SYNC_EVIDENCE.md), [R1B evidence](docs/R1B_EVIDENCE.md), [R1 architecture](docs/ARCHITECTURE_R1.md), [R0 architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
+**Status: R1C laboratory core: signed ingress, persistent SQLite FTS5 catalog, author-scoped deletion, and bounded loopback WebSocket snapshot and resumable page sync experiment, verified two-copy local photo staging, signed media references, and a read-only local web demo. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [web evidence](docs/R1C_WEB_EVIDENCE.md), [media evidence](docs/R1C_MEDIA_EVIDENCE.md), [sync evidence](docs/R1B_SYNC_EVIDENCE.md), [R1B evidence](docs/R1B_EVIDENCE.md), [R1 architecture](docs/ARCHITECTURE_R1.md), [R0 architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
 
 ## Run locally
 
@@ -16,6 +16,14 @@ cargo run --locked --example signed_listing
 ```
 
 The example creates an ephemeral key and a synthetic listing. It does not publish to any relay.
+
+### Local web demo
+
+```sh
+cargo run --locked --example web_catalog -- 8787
+```
+
+Open http://127.0.0.1:8787/ on the same computer. Six synthetic listings, no real sales. Loopback-only, read-only; exits after 30 minutes idle. In a separate terminal, test with `python3 scripts/smoke_web.py 8787` (Windows: `py -3 -X utf8 scripts/smoke_web.py 8787`). Do not expose this laboratory server to the internet.
 
 ## License
 
