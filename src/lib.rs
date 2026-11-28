@@ -2,6 +2,11 @@
 use nostr::prelude::*;
 use std::error::Error;
 
+mod catalog;
+mod validation;
+pub use catalog::{Catalog, InsertOutcome};
+pub use validation::{validate_received_json, ValidatedListing, ValidationError, MAX_EVENT_BYTES};
+
 #[derive(Clone, Debug)]
 pub struct ListingDraft {
     pub id: String,
@@ -44,7 +49,7 @@ impl ListingDraft {
         let event = EventBuilder::new(Kind::from(30402u16), self.description.clone())
             .tags(tags)
             .finalize(keys)?;
-        event.verify()?;
+        validate_received_json(&event.as_json(), event.created_at.as_secs())?;
         Ok(event)
     }
 }

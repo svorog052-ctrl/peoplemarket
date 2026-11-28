@@ -4,7 +4,7 @@ An open, decentralized marketplace protocol. Free listings, fair discovery, user
 
 Открытый протокол объявлений. Публикация, поиск и обычное общение бесплатны. Платное продвижение в органической выдаче запрещено. Официальные Telegram/MAX-боты и коммерческие приложения могут финансировать инфраструктуру прозрачной рекламой и дополнительными услугами.
 
-**Status: R0 experimental core. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
+**Status: R1A experimental core: signed listing ingress and deterministic in-memory catalog. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [R1 architecture](docs/ARCHITECTURE_R1.md), [R0 architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
 
 ## Run locally
 
