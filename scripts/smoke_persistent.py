@@ -136,6 +136,10 @@ with tempfile.TemporaryDirectory() as root:
         assert b'Synthetic encrypted chat marker' not in request("/")[2]
         assert request("/seller/read/"+chat_id,{"csrf":csrf_for(recovered)},recovered)[0]==303
         assert request("/seller/chat/"+chat_id,{"csrf":csrf_for(recovered),"message":"Synthetic reply marker"},recovered)[0]==303
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf_for(stranger),"revision":id},stranger)[0]==404
+        assert request("/seller/confirm/"+chat_id,{"csrf":"invalid","revision":id},other)[0]==403
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf_for(other),"revision":id},other)[0]==303
+        assert b'data-trade="pending"' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
         csrf=csrf_for(recovered)
         assert b'Persistent bicycle' in request("/seller/favorites",cookie=recovered)[2]
         data.update({"csrf":csrf,"price":"1250"})
@@ -145,6 +149,36 @@ with tempfile.TemporaryDirectory() as root:
         assert new_id!=id
         favorites=request("/seller/favorites",cookie=recovered)[2]
         assert new_id.encode() in favorites and b'1250 RUB' in favorites
+        assert request("/seller/report/"+new_id,{"csrf":csrf,"reason":"fraud"},recovered)[0]==409
+        assert request("/seller/report/"+new_id,{"csrf":"invalid","reason":"fraud"},other)[0]==403
+        assert request("/seller/report/"+new_id,{"csrf":csrf_for(other),"reason":"invalid"},other)[0]==409
+        assert request("/seller/report/"+new_id,{"csrf":csrf_for(other),"reason":"fraud"},other)[0]==303
+        assert request("/seller/report/"+new_id,{"csrf":csrf_for(other),"reason":"fraud"},other)[0]==409
+        assert request("/listing/"+new_id)[0]==200
+        assert b'Pending' not in request("/seller/reports",cookie=stranger)[2]
+        with closing(sqlite3.connect(dbroot/"meta.db")) as db:
+            report_id=db.execute("SELECT id FROM reports").fetchone()[0]
+            assert db.execute("SELECT count(*) FROM reports").fetchone()[0]==1
+        subprocess.run([str(exe),"--moderate","hide",str(report_id)],cwd=root,check=True,capture_output=True)
+        assert request("/listing/"+new_id)[0]==404
+        assert request(photo_url.replace(id,new_id))[0]==404
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":new_id},recovered)[0]==409
+        assert b'Persistent bicycle' not in request("/?q=bicycle")[2]
+        assert b'Persistent bicycle' not in request("/seller/favorites",cookie=recovered)[2]
+        assert request("/seller/contact/"+new_id,cookie=other)[0]==404
+        assert request("/seller/appeal/"+new_id,{"csrf":csrf_for(other)},other)[0]==404
+        assert request("/seller/appeal/"+new_id,{"csrf":csrf},recovered)[0]==303
+        with closing(sqlite3.connect(dbroot/"meta.db")) as db:
+            appeal_id=db.execute("SELECT id FROM appeals").fetchone()[0]
+            assert db.execute("SELECT count(*) FROM local_hides").fetchone()[0]==1
+        subprocess.run([str(exe),"--moderate","restore",str(appeal_id)],cwd=root,check=True,capture_output=True)
+        assert request("/listing/"+new_id)[0]==200
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":id},recovered)[0]==409
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":new_id},recovered)[0]==303
+        assert b'data-trade="pending"' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf_for(other),"revision":new_id},other)[0]==303
+        assert request("/seller/confirm/"+chat_id,{"csrf":csrf_for(other),"revision":new_id},other)[0]==303
+        assert b'data-trade="both"' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
         assert len(re.findall(rb'src="/media/[0-9a-f]{64}/[0-9a-f]{64}"',request("/listing/"+new_id)[2]))==8
         data["photo"]=base64.b64encode(png((11,33,99))).decode()
         assert request("/seller/edit/"+new_id,data,recovered)[0]==303
@@ -156,6 +190,9 @@ with tempfile.TemporaryDirectory() as root:
         assert request(photo_url)[0]==404
     finally:stop(p)
     with closing(sqlite3.connect(dbroot/"meta.db")) as db:
+        assert db.execute("SELECT count(*) FROM trade_claims").fetchone()[0]==2
+        assert db.execute("SELECT count(DISTINCT revision) FROM trade_claims").fetchone()[0]==1
+        assert db.execute("SELECT count(*) FROM moderation_log").fetchone()[0]==2
         assert db.execute("SELECT count(*) FROM chat_messages").fetchone()[0]==2
         assert db.execute("SELECT count(*) FROM chat_messages WHERE is_read=0").fetchone()[0]==1
         for (cipher,) in db.execute("SELECT event FROM chat_messages"):
@@ -171,6 +208,7 @@ with tempfile.TemporaryDirectory() as root:
         recovered=login(key)
         assert b'/seller/delete/' not in request("/seller",cookie=recovered)[2]
         assert b'Synthetic reply marker' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
+        assert b'data-trade="both"' in request("/seller/chat/"+chat_id,cookie=recovered)[2]
         buyer_recovered=login(otherkey)
         assert b'Synthetic reply marker' in request("/seller/chat/"+chat_id,cookie=buyer_recovered)[2]
         assert request("/seller/read/"+chat_id,{"csrf":csrf_for(buyer_recovered)},buyer_recovered)[0]==303
@@ -178,4 +216,4 @@ with tempfile.TemporaryDirectory() as root:
         assert request("/seller/unfavorite/"+favorite_id,{"csrf":csrf_for(recovered)},recovered)[0]==303
         assert b'/seller/unfavorite/' not in request("/seller/favorites",cookie=recovered)[2]
     finally:stop(p)
-print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, filters, favorites, gallery, signed encrypted chat, owner isolation, no persisted secret.")
+print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, filters, favorites, gallery, signed encrypted chat, moderation, appeals, signed bilateral claims, owner isolation, no persisted secret.")

@@ -471,7 +471,18 @@ impl PersistentCatalog {
         f: &crate::CatalogFilter,
         limit: usize,
     ) -> Result<Vec<Event>, StoreError> {
+        self.filtered_visible(f, limit, &std::collections::HashSet::new())
+    }
+    pub fn filtered_visible(
+        &self,
+        f: &crate::CatalogFilter,
+        limit: usize,
+        hidden: &std::collections::HashSet<(String, String)>,
+    ) -> Result<Vec<Event>, StoreError> {
         use crate::SortOrder;
+        if hidden.len() > 1024 {
+            return Err(StoreError::Limit);
+        }
         if limit == 0
             || limit > 100
             || f.min_price.is_some_and(|v| v > 999999999999)
@@ -530,7 +541,7 @@ impl PersistentCatalog {
             SortOrder::PriceAsc => format!("{exact} ASC,heads.created DESC"),
             SortOrder::PriceDesc => format!("{exact} DESC,heads.created DESC"),
         };
-        let sql=format!("SELECT heads.json FROM {from} WHERE heads.active=1 AND {search} AND (?2 IS NULL OR {category}=?2) AND (?3 IS NULL OR {curr}=?3) AND (?4 IS NULL OR {exact}>=?4) AND (?5 IS NULL OR {exact}<=?5) ORDER BY {order},heads.event_id ASC LIMIT ?6");
+        let sql=format!("SELECT heads.json FROM {from} WHERE heads.active=1 AND {search} AND NOT EXISTS (SELECT 1 FROM json_each(?7) h WHERE json_extract(h.value,'$[0]')=heads.author AND json_extract(h.value,'$[1]')=heads.ident) AND (?2 IS NULL OR {category}=?2) AND (?3 IS NULL OR {curr}=?3) AND (?4 IS NULL OR {exact}>=?4) AND (?5 IS NULL OR {exact}<=?5) ORDER BY {order},heads.event_id ASC LIMIT ?6");
         let bound = |n: u64| format!("{n:012}00000000");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(
@@ -540,7 +551,9 @@ impl PersistentCatalog {
                 currency,
                 f.min_price.map(bound),
                 f.max_price.map(bound),
-                limit as i64
+                limit as i64,
+                serde_json::to_string(&hidden.iter().collect::<Vec<_>>())
+                    .map_err(|_| StoreError::Schema)?
             ],
             |r| r.get::<_, String>(0),
         )?;

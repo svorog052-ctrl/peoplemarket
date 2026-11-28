@@ -140,3 +140,6 @@ pub use filter::{CatalogFilter, Category, SortOrder};
 
 mod chat;
 pub use chat::validate_chat_text;
+
+mod trust;
+pub use trust::verify_test_trade;

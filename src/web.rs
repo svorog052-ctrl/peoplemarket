@@ -55,6 +55,7 @@ pub struct CatalogWeb<'a> {
     approved: &'a ApprovedPhotos,
     seller_nav: bool,
     favorites: bool,
+    hidden: HashSet<(String, String)>,
 }
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -207,6 +208,7 @@ impl<'a> CatalogWeb<'a> {
             approved,
             seller_nav: false,
             favorites: false,
+            hidden: HashSet::new(),
         }
     }
     pub fn with_seller_nav(mut self) -> Self {
@@ -216,6 +218,15 @@ impl<'a> CatalogWeb<'a> {
     pub fn with_favorites(mut self, enabled: bool) -> Self {
         self.favorites = enabled;
         self
+    }
+    pub fn with_hidden(mut self, hidden: HashSet<(String, String)>) -> Self {
+        self.hidden = hidden;
+        self
+    }
+    fn visible(&self, e: &Event) -> bool {
+        !self
+            .hidden
+            .contains(&(e.pubkey.to_hex(), tag(e, "d", 1).to_owned()))
     }
     fn page(&self, title: &str, filters: &crate::CatalogFilter, content: &str) -> String {
         let html = page(title, filters, content);
@@ -267,12 +278,13 @@ impl<'a> CatalogWeb<'a> {
     }
     fn catalog(&self, f: &crate::CatalogFilter) -> WebResponse {
         let q = &f.query;
-        let result = self.db.filtered(f, 60);
+        let result = self.db.filtered_visible(f, 60, &self.hidden);
         let events = match result {
             Ok(v) => v,
             Err(StoreError::InvalidSearch) => return WebResponse::error(400, "Некорректный поиск"),
             Err(_) => return WebResponse::error(500, "Каталог недоступен"),
         };
+        let events: Vec<_> = events.into_iter().filter(|e| self.visible(e)).collect();
         let mut html = String::new();
         if q.trim().is_empty() {
             html.push_str("<section class=\"hero\"><div><p class=\"eyebrow\">НАРОДНЫЙ РЫНОК</p><h1>Покупайте и продавайте свободно.</h1><p>Открытый протокол. Никакого платного продвижения.</p></div></section>");
@@ -308,6 +320,9 @@ impl<'a> CatalogWeb<'a> {
             Ok(None) => return WebResponse::error(404, "Объявление недоступно"),
             Err(_) => return WebResponse::error(500, "Каталог недоступен"),
         };
+        if !self.visible(&e) {
+            return WebResponse::error(404, "Объявление недоступно");
+        }
         let title = escape(tag(&e, "title", 1));
         let category = crate::Category::parse(tag(&e, "pm-category", 1))
             .unwrap_or_default()
@@ -326,7 +341,7 @@ impl<'a> CatalogWeb<'a> {
         }
         let html=format!("<a class=\"back\" href=\"/\">← Все объявления</a><section class=\"detail\"><div class=\"gallery\">{photos}</div><div><h1>{title}</h1><strong class=\"price\">{} {}</strong><p>{}</p><p class=\"notice\">{category}</p><p class=\"description\">{}</p><p class=\"trust\">Криптографическая подпись проверена. Личность и товар не проверены.</p></div></section>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)),escape(&e.content));
         let html = if self.favorites {
-            format!("{html}<p><a class=\"seller-nav\" href=\"/seller/favorite/{id}\">В избранное</a> · <a class=\"seller-nav\" href=\"/seller/contact/{id}\">Написать продавцу</a> · <a href=\"/seller/favorites\">Моё избранное</a></p>")
+            format!("{html}<p><a class=\"seller-nav\" href=\"/seller/favorite/{id}\">В избранное</a> · <a class=\"seller-nav\" href=\"/seller/contact/{id}\">Написать продавцу</a> · <a class=\"seller-nav\" href=\"/seller/report/{id}\">Пожаловаться</a> · <a href=\"/seller/favorites\">Моё избранное</a></p>")
         } else {
             html
         };
@@ -339,6 +354,9 @@ impl<'a> CatalogWeb<'a> {
         let Ok(Some(e)) = self.db.active_by_id(id) else {
             return WebResponse::error(404, "Фото недоступно");
         };
+        if !self.visible(&e) {
+            return WebResponse::error(404, "Фото недоступно");
+        }
         if !self
             .refs(&e)
             .iter()

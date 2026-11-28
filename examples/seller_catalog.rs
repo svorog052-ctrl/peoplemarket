@@ -255,6 +255,8 @@ fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
                 | "recovery"
                 | "category"
                 | "message"
+                | "reason"
+                | "revision"
         ) || map.insert(k, v).is_some()
         {
             return None;
@@ -333,13 +335,23 @@ impl Lab {
             && path != "/seller/favorites"
             && !path.starts_with("/seller/favorite/")
             && path != "/seller/messages"
+            && path != "/seller/reports"
+            && !path.starts_with("/seller/report/")
             && !path.starts_with("/seller/contact/")
             && !path.starts_with("/seller/chat/")
         {
+            let hidden = match &self.meta {
+                Some(meta) => match meta.hidden() {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Модерация недоступна."),
+                },
+                None => Default::default(),
+            };
             return Reply::web(
                 CatalogWeb::new(&self.db, &self.media, &self.approved)
                     .with_seller_nav()
                     .with_favorites(self.meta.is_some())
+                    .with_hidden(hidden)
                     .get(path),
             );
         }
@@ -366,6 +378,50 @@ impl Lab {
                 r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте временный тестовый аккаунт. Он действует только в этом браузере до завершения процесса.</p><form action="/seller/new" method="post"><button class="primary">Создать тестовый аккаунт</button></form></section>"#,
             ));
         };
+        if path == "/seller/reports" || path.starts_with("/seller/report/") {
+            let Some(meta) = &self.meta else {
+                return Reply::text(404, "Жалобы доступны в постоянной версии.");
+            };
+            let mut html=String::from("<section class=\"seller-panel\"><h1>Жалобы</h1><p><a href=\"/seller\">Мой кабинет</a> · Жалоба не означает доказанного нарушения.</p>");
+            if let Some(id) = path.strip_prefix("/seller/report/") {
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                if e.pubkey == s.desk.author() {
+                    return Reply::text(400, "Нельзя жаловаться на собственное объявление.");
+                }
+                match meta.is_hidden(&e) {
+                    Ok(false) => {}
+                    Ok(true) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Модерация недоступна."),
+                }
+                let _=write!(html,"<h2>{}</h2><form method=\"post\" action=\"/seller/report/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label>Причина<select name=\"reason\"><option value=\"fraud\">Подозрение на мошенничество</option><option value=\"prohibited\">Запрещённый товар</option><option value=\"spam\">Спам</option><option value=\"other\">Другое</option></select></label><button class=\"primary\">Отправить жалобу</button></form>",esc(tag(&e,"title",1)),s.csrf);
+            } else {
+                let reports = match meta.my_reports(&s.desk.author().to_hex()) {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Жалобы недоступны."),
+                };
+                for (id, reason, status) in reports {
+                    let reason = match reason.as_str() {
+                        "fraud" => "Подозрение на мошенничество",
+                        "prohibited" => "Запрещённый товар",
+                        "spam" => "Спам",
+                        _ => "Другое",
+                    };
+                    let status = match status.as_str() {
+                        "hide" => "Скрыто оператором",
+                        "dismiss" => "Отклонено",
+                        _ => "На рассмотрении",
+                    };
+                    let _=write!(html,"<article class=\"seller-item\">Жалоба №{id} · {reason} · {status}</article>");
+                }
+            }
+            html.push_str("</section>");
+            return Reply::html(page(&html));
+        }
+
         if path == "/seller/messages"
             || path.starts_with("/seller/contact/")
             || path.starts_with("/seller/chat/")
@@ -377,7 +433,11 @@ impl Lab {
             let mut html=String::from("<section class=\"seller-panel\"><h1>Сообщения</h1><p><a href=\"/seller\">Мой кабинет</a> · <a href=\"/seller/messages\">Все диалоги</a></p><p class=\"notice\">Тестовая переписка. Текст зашифрован на диске, но сервер обрабатывает его в открытом виде. Не отправляйте личные данные.</p>");
             if let Some(id) = path.strip_prefix("/seller/contact/") {
                 let e = match self.db.active_by_id(id) {
-                    Ok(Some(e)) => e,
+                    Ok(Some(e)) => match meta.is_hidden(&e) {
+                        Ok(false) => e,
+                        Ok(true) => return Reply::text(404, "Объявление недоступно."),
+                        Err(_) => return Reply::text(500, "Модерация недоступна."),
+                    },
                     Ok(None) => return Reply::text(404, "Объявление недоступно."),
                     Err(_) => return Reply::text(500, "Каталог недоступен."),
                 };
@@ -401,6 +461,51 @@ impl Lab {
                     Ok(None) => return Reply::text(404, "Диалог недоступен."),
                     Err(_) => return Reply::text(500, "Сообщения недоступны."),
                 };
+                let (buyer_claim, seller_claim) = match meta.trade_status(&thread) {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Не удалось проверить подтверждения."),
+                };
+                let complete = buyer_claim.is_some() && buyer_claim == seller_claim;
+                html.push_str("<section class=\"trust\"><h3>Подтверждение тестовой сделки</h3><p>Это заявления участников, не подтверждение оплаты или доставки. Рейтинг не начисляется.</p>");
+                if complete {
+                    html.push_str("<p data-trade=\"both\">Обе стороны подтвердили одну версию объявления.</p>");
+                } else {
+                    let current = PublicKey::parse(&thread.seller)
+                        .ok()
+                        .and_then(|k| self.db.active_by_address(k, &thread.ident).ok().flatten())
+                        .filter(|e| matches!(meta.is_hidden(e), Ok(false)));
+                    if let Some(e) = current {
+                        let rev = e.id.to_hex();
+                        let mine = if owner == thread.buyer {
+                            &buyer_claim
+                        } else {
+                            &seller_claim
+                        };
+                        let other = if owner == thread.buyer {
+                            &seller_claim
+                        } else {
+                            &buyer_claim
+                        };
+                        let _ = write!(
+                            html,
+                            "<p data-trade=\"pending\">Вы: {} · Собеседник: {}</p>",
+                            if mine.as_deref() == Some(rev.as_str()) {
+                                "подтвердили"
+                            } else {
+                                "не подтвердили текущую версию"
+                            },
+                            if other.as_deref() == Some(rev.as_str()) {
+                                "подтвердил"
+                            } else {
+                                "не подтвердил текущую версию"
+                            }
+                        );
+                        let _=write!(html,"<p>{} · {} {}</p><form method=\"post\" action=\"/seller/confirm/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"revision\" value=\"{rev}\"><button>Подтвердить тестовую сделку</button></form>",esc(tag(&e,"title",1)),esc(tag(&e,"price",1)),esc(tag(&e,"currency",2)),s.csrf);
+                    } else {
+                        html.push_str("<p>Нет доступной текущей версии объявления.</p>");
+                    }
+                }
+                html.push_str("</section>");
                 let messages = match meta.messages(&s.desk, id) {
                     Ok(Some(v)) => v,
                     Ok(None) => return Reply::text(404, "Диалог недоступен."),
@@ -436,6 +541,7 @@ impl Lab {
                     let title = PublicKey::parse(&t.seller)
                         .ok()
                         .and_then(|k| self.db.active_by_address(k, &t.ident).ok().flatten())
+                        .filter(|e| matches!(meta.is_hidden(e), Ok(false)))
                         .map(|e| esc(tag(&e, "title", 1)))
                         .unwrap_or_else(|| "Объявление недоступно".into());
                     let _=write!(html,"<article class=\"seller-item\"><a href=\"/seller/chat/{}\">{title} · Диалог №{}</a><span>Новых: {}</span></article>",t.id,t.id,t.unread);
@@ -451,7 +557,11 @@ impl Lab {
             let mut html=String::from("<section class=\"seller-panel\"><h1>Избранное</h1><p><a href=\"/seller\">Мой кабинет</a> · <a href=\"/\">Каталог</a></p>");
             if let Some(id) = path.strip_prefix("/seller/favorite/") {
                 let e = match self.db.active_by_id(id) {
-                    Ok(Some(e)) => e,
+                    Ok(Some(e)) => match meta.is_hidden(&e) {
+                        Ok(false) => e,
+                        Ok(true) => return Reply::text(404, "Объявление недоступно."),
+                        Err(_) => return Reply::text(500, "Модерация недоступна."),
+                    },
                     Ok(None) => return Reply::text(404, "Объявление недоступно."),
                     Err(_) => return Reply::text(500, "Каталог недоступен."),
                 };
@@ -472,17 +582,18 @@ impl Lab {
                         Ok(v) => v,
                         Err(_) => return Reply::text(500, "Каталог недоступен."),
                     };
-                    let title = if let Some(e) = event {
-                        format!(
-                            "<a href=\"/listing/{}\">{}</a><p>{} {}</p>",
-                            e.id.to_hex(),
-                            esc(tag(&e, "title", 1)),
-                            esc(tag(&e, "price", 1)),
-                            esc(tag(&e, "price", 2))
-                        )
-                    } else {
-                        "<span>Объявление больше недоступно</span>".into()
-                    };
+                    let title =
+                        if let Some(e) = event.filter(|e| matches!(meta.is_hidden(e), Ok(false))) {
+                            format!(
+                                "<a href=\"/listing/{}\">{}</a><p>{} {}</p>",
+                                e.id.to_hex(),
+                                esc(tag(&e, "title", 1)),
+                                esc(tag(&e, "price", 1)),
+                                esc(tag(&e, "price", 2))
+                            )
+                        } else {
+                            "<span>Объявление больше недоступно</span>".into()
+                        };
                     let _=write!(html,"<article class=\"seller-item\"><div>{title}</div><form method=\"post\" action=\"/seller/unfavorite/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Убрать</button></form></article>",s.csrf);
                 }
             }
@@ -513,7 +624,7 @@ impl Lab {
                 "<p><a class=\"seller-nav\" href=\"/seller/messages\">Сообщения ({unread})</a></p>"
             );
             html.push_str(
-                "<p><a class=\"seller-nav\" href=\"/seller/favorites\">Моё избранное</a></p>",
+                "<p><a class=\"seller-nav\" href=\"/seller/favorites\">Моё избранное</a> · <a class=\"seller-nav\" href=\"/seller/reports\">Мои жалобы</a></p>",
             );
         }
         if events.is_empty() {
@@ -522,7 +633,17 @@ impl Lab {
         for e in events {
             let id = e.id.to_hex();
             let sold = tag(&e, "status", 1) == "sold";
-            let _=write!(html,"<article class=\"seller-item\"><div><strong>{}</strong><p>{} {} · {}</p></div><div class=\"actions\">",esc(tag(&e,"title",1)),esc(tag(&e,"price",1)),esc(tag(&e,"currency",2)),if sold{"Продано"}else{"Активно"});
+            let hidden = match &self.meta {
+                Some(meta) => match meta.is_hidden(&e) {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Модерация недоступна."),
+                },
+                None => false,
+            };
+            let _=write!(html,"<article class=\"seller-item\"><div><strong>{}</strong><p>{} {} · {}</p></div><div class=\"actions\">",esc(tag(&e,"title",1)),esc(tag(&e,"price",1)),esc(tag(&e,"currency",2)),if hidden{"Скрыто оператором"}else if sold{"Продано"}else{"Активно"});
+            if hidden {
+                let _=write!(html,"<form method=\"post\" action=\"/seller/appeal/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Оспорить скрытие</button></form>",s.csrf);
+            }
             if !sold {
                 let _=write!(html,"<a href=\"/listing/{id}\">Открыть</a><a href=\"/seller/edit/{id}\">Изменить</a><form method=\"post\" action=\"/seller/sold/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Продано</button></form>",s.csrf);
             }
@@ -629,6 +750,83 @@ impl Lab {
                 "pm_seller_v2=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
             ));
         }
+        if let Some(id) = path.strip_prefix("/seller/confirm/") {
+            let Some(meta) = self.meta.as_mut() else {
+                return Reply::text(404, "Подтверждение недоступно.");
+            };
+            let Ok(id) = id.parse::<i64>() else {
+                return Reply::text(404, "Диалог недоступен.");
+            };
+            let Some(revision) = f.get("revision").filter(|_| f.len() == 2) else {
+                return Reply::text(400, "Некорректная форма.");
+            };
+            let thread = match meta.thread(&s.desk.author().to_hex(), id) {
+                Ok(Some(t)) => t,
+                Ok(None) => return Reply::text(404, "Диалог недоступен."),
+                Err(_) => return Reply::text(500, "Диалоги недоступны."),
+            };
+            let Ok(seller) = PublicKey::parse(&thread.seller) else {
+                return Reply::text(500, "Диалог повреждён.");
+            };
+            let e = match self.db.active_by_address(seller, &thread.ident) {
+                Ok(Some(e)) => e,
+                Ok(None) => return Reply::text(409, "Объявление недоступно."),
+                Err(_) => return Reply::text(500, "Каталог недоступен."),
+            };
+            if e.id.to_hex() != *revision || !matches!(meta.is_hidden(&e), Ok(false)) {
+                return Reply::text(409, "Версия объявления изменилась или недоступна.");
+            }
+            return match meta.confirm_trade(&s.desk, &thread, e.id, now()) {
+                Ok(true) => {
+                    let mut r = Reply::redirect(None);
+                    r.location = Some("/seller/messages");
+                    r
+                }
+                Ok(false) => Reply::text(409, "Подтверждение недоступно."),
+                Err(_) => Reply::text(500, "Не удалось сохранить подтверждение."),
+            };
+        }
+        if path.starts_with("/seller/report/") || path.starts_with("/seller/appeal/") {
+            let Some(meta) = self.meta.as_mut() else {
+                return Reply::text(404, "Модерация недоступна.");
+            };
+            let owner = s.desk.author().to_hex();
+            let result = if let Some(id) = path.strip_prefix("/seller/report/") {
+                let Some(reason) = f.get("reason").filter(|_| f.len() == 2) else {
+                    return Reply::text(400, "Выберите причину.");
+                };
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                meta.report(&owner, &e, reason, now())
+            } else {
+                if f.len() != 1 {
+                    return Reply::text(400, "Некорректная форма.");
+                }
+                let id = path.strip_prefix("/seller/appeal/").unwrap_or("");
+                let e = match s.desk.get(&self.db, id) {
+                    Ok(e) => e,
+                    Err(e) => return seller_error(e),
+                };
+                meta.appeal(&owner, &e, now())
+            };
+            return match result {
+                Ok(true) => {
+                    let mut r = Reply::redirect(None);
+                    if path.starts_with("/seller/report/") {
+                        r.location = Some("/seller/reports");
+                    }
+                    r
+                }
+                Ok(false) => {
+                    Reply::text(409, "Жалоба или обращение уже существует либо недоступно.")
+                }
+                Err(_) => Reply::text(500, "Модерация недоступна."),
+            };
+        }
+
         if path.starts_with("/seller/contact/")
             || path.starts_with("/seller/chat/")
             || path.starts_with("/seller/read/")
@@ -665,7 +863,11 @@ impl Lab {
             }
             let sent = if let Some(id) = path.strip_prefix("/seller/contact/") {
                 let e = match self.db.active_by_id(id) {
-                    Ok(Some(e)) => e,
+                    Ok(Some(e)) => match meta.is_hidden(&e) {
+                        Ok(false) => e,
+                        Ok(true) => return Reply::text(404, "Объявление недоступно."),
+                        Err(_) => return Reply::text(500, "Модерация недоступна."),
+                    },
                     Ok(None) => return Reply::text(404, "Объявление недоступно."),
                     Err(_) => return Reply::text(500, "Каталог недоступен."),
                 };
@@ -701,7 +903,11 @@ impl Lab {
             let owner = s.desk.author().to_hex();
             let result = if let Some(id) = path.strip_prefix("/seller/favorite/") {
                 let e = match self.db.active_by_id(id) {
-                    Ok(Some(e)) => e,
+                    Ok(Some(e)) => match meta.is_hidden(&e) {
+                        Ok(false) => e,
+                        Ok(true) => return Reply::text(404, "Объявление недоступно."),
+                        Err(_) => return Reply::text(500, "Модерация недоступна."),
+                    },
                     Ok(None) => return Reply::text(404, "Объявление недоступно."),
                     Err(_) => return Reply::text(500, "Каталог недоступен."),
                 };
@@ -924,6 +1130,21 @@ fn seed(lab: &mut Lab) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--moderate") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let db = std::env::current_dir()?.join("target/persistent-lab/meta.db");
+        if !db.is_file() {
+            return Err("existing persistent database required".into());
+        }
+        let mut meta = LabMeta::open(&db)?;
+        match args.as_slice(){
+            [a] if a=="list"=>meta.operator_list()?,
+            [a,id] if a=="evidence"=>meta.operator_evidence(id.parse()?)?,
+            [action,id]=>if !meta.operator_decide(id.parse()?,action,now())?{return Err("invalid or already reviewed decision".into());},
+            _=>return Err("usage: --moderate list | evidence ID | hide ID | dismiss ID | restore APPEAL_ID | deny-appeal APPEAL_ID".into()),
+        }
+        return Ok(());
+    }
     let port = std::env::args()
         .nth(1)
         .map(|p| p.parse::<u16>())
