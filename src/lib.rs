@@ -146,3 +146,9 @@ pub use trust::verify_test_trade;
 
 mod federation;
 pub use federation::FederationCatalog;
+
+mod identity;
+pub use identity::{AuthChallenge, AuthError, PortableAuth};
+
+mod client_vault;
+pub use client_vault::{create_client_vault, unlock_client_vault};

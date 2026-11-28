@@ -29,3 +29,6 @@ jobs:
       - run: python scripts/smoke_federation_bundle.py
 
       - run: python scripts/smoke_federation_delta.py
+
+      - run: cargo +stable build --locked --example portable_identity
+      - run: python scripts/smoke_portable_identity.py
