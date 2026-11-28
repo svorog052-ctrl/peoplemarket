@@ -587,15 +587,133 @@ fn preview(root: &Path, policy: &Path, port: u16) -> Result<()> {
     }
 }
 
+// Operator-approved, offline export from the isolated synthetic web cabinet.
+// Never access the live seller database; do not export accounts or sessions.
+fn cabinet_export(root: &Path, policy: &Path, out: &Path) -> Result<()> {
+    use peoplemarket_core::PersistentCatalog;
+    if !root.join("web-identity-lab").is_file()
+        || !root.join("web-identity.db").is_file()
+        || !root.join("media-a").is_dir()
+        || !root.join("media-b").is_dir()
+    {
+        return Err("existing isolated web cabinet required".into());
+    }
+    let v: Value = serde_json::from_slice(&read(policy, 144 * 1024)?)?;
+    let o = v
+        .as_object()
+        .filter(|o| o.len() == 4)
+        .ok_or("policy shape")?;
+    if o.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err("policy version".into());
+    }
+    let list = |name: &str, limit: usize| -> Result<HashSet<String>> {
+        let a = o
+            .get(name)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() <= limit)
+            .ok_or("policy count")?;
+        let mut ids = HashSet::new();
+        for v in a {
+            let s = v.as_str().ok_or("policy id")?;
+            BlobId::parse(s)?;
+            if !ids.insert(s.to_owned()) {
+                return Err("duplicate policy id".into());
+            }
+        }
+        Ok(ids)
+    };
+    let allowed = list("authors", 32)?;
+    if allowed.is_empty() {
+        return Err("empty author policy".into());
+    }
+    let authors: HashSet<PublicKey> = allowed
+        .iter()
+        .map(|s| PublicKey::parse(s))
+        .collect::<std::result::Result<_, _>>()?;
+    let approved = list("approved", 1024)?;
+    let deletions = list("deletions", 1024)?;
+    if approved.len() + deletions.len() > 1024 || !approved.is_disjoint(&deletions) {
+        return Err("invalid selection".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join("web-identity.lock"))?;
+    lock.try_lock()?;
+    let db = PersistentCatalog::open(root.join("web-identity.db"))?;
+    let media = MirroredMedia::open(root.join("media-a"), root.join("media-b"))?;
+    let mut events = Vec::new();
+    for id in approved {
+        let e = db
+            .active_by_id(&id)?
+            .ok_or("approved revision no longer active")?;
+        if !authors.contains(&e.pubkey) {
+            return Err("author not approved".into());
+        }
+        events.push(e.as_json());
+    }
+    // Exact, explicitly selected signed deletions; never interpret absence as deletion.
+    let mut pending = deletions;
+    let mut cursor = None;
+    for _ in 0..64 {
+        if pending.is_empty() {
+            break;
+        }
+        let page = db.export_page(cursor.as_deref(), 100)?;
+        if page.is_empty() {
+            break;
+        }
+        let n = page.len();
+        for e in page {
+            let id = e.id.to_hex();
+            cursor = Some(id.clone());
+            if pending.remove(&id) {
+                if e.kind.as_u16() != 5 || !authors.contains(&e.pubkey) {
+                    return Err("invalid deletion selection".into());
+                }
+                events.push(e.as_json());
+            }
+        }
+        if n < 100 {
+            break;
+        }
+    }
+    if !pending.is_empty() {
+        return Err("selected deletion unavailable within bound".into());
+    }
+    events.sort_unstable_by_key(|raw| {
+        Event::from_json(raw)
+            .map(|e| e.id.to_hex())
+            .unwrap_or_default()
+    });
+    let refs = Bundle::refs(&events, &authors)?;
+    let mut blobs = HashMap::new();
+    let mut total = 0usize;
+    for id in refs {
+        media.verify_replica_jpeg(&id)?;
+        let bytes = media.fetch(&id)?;
+        total = total.checked_add(bytes.len()).ok_or("media limit")?;
+        if total > MAX_MEDIA {
+            return Err("media limit".into());
+        }
+        blobs.insert(id, bytes);
+    }
+    // The usual receiving-node validation still applies.
+    write(out, &Bundle { events, blobs }.value())?;
+    println!("CABINET_EXPORT_OK");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     match a.as_slice(){
         [mode,out,del,title] if mode=="--fixture"=>fixture(Path::new(out),Path::new(del),title),
         [mode,root,policy] if mode=="--init"=>init_node(Path::new(root),Path::new(policy)),
         [mode,root,path] if matches!(mode.as_str(),"--import"|"--export"|"--inventory")=>run(mode,Path::new(root),Some(Path::new(path)),None),
+        [mode,root,policy,out] if mode=="--cabinet-export"=>cabinet_export(Path::new(root),Path::new(policy),Path::new(out)),
         [mode,root,policy,port] if mode=="--preview"=>preview(Path::new(root),Path::new(policy),port.parse()?),
         [mode,root,peer,path] if mode=="--delta"=>run(mode,Path::new(root),Some(Path::new(path)),Some(Path::new(peer))),
         [mode,root] if mode=="--status"=>run(mode,Path::new(root),None,None),
-        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --init NEW_ROOT APPROVED_POLICY | --inventory ROOT FILE | --delta ROOT PEER_INVENTORY FILE | --preview ROOT APPROVALS PORT | --status ROOT".into()),
+        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --init NEW_ROOT APPROVED_POLICY | --inventory ROOT FILE | --delta ROOT PEER_INVENTORY FILE | --preview ROOT APPROVALS PORT | --cabinet-export ROOT POLICY OUT | --status ROOT".into()),
     }
 }

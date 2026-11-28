@@ -155,6 +155,30 @@ with tempfile.TemporaryDirectory() as tmp:
                 r=req("/api/media/"+e["id"]+"/"+digest,cookie=new)
                 assert r[0]==200 and hashlib.sha256(r[2]).hexdigest()==digest
                 assert all(hashlib.sha256((root/d/digest).read_bytes()).hexdigest()==digest for d in ("media-a","media-b"))
+        bundle=base/"target/debug/examples"/("federation_bundle"+suffix)
+        def bundle_call(*args,ok=True):
+            r=subprocess.run([str(bundle),*map(str,args)],capture_output=True,timeout=60)
+            assert (r.returncode==0)==ok,(r.returncode,r.stdout[-500:],r.stderr[-500:])
+            return r.stdout
+        policy=root/"export-policy.json";auth=root/"peer-authors.json";peer=root/"peer"
+        auth.write_text(json.dumps([alice["author"]]),encoding="utf-8")
+        def export_policy(approved,deletions=(),authors=None):
+            policy.write_text(json.dumps({"version":1,"authors":authors or [alice["author"]],"approved":approved,"deletions":list(deletions)}),encoding="utf-8")
+        export_policy([e["id"]])
+        bundle_call("--cabinet-export",root,policy,root/"locked.json",ok=False)
+        stop(server);server=None
+        export_policy([e["id"]],authors=[bob["author"]])
+        bundle_call("--cabinet-export",root,policy,root/"wrong-author.json",ok=False)
+        export_policy([e["id"]])
+        initial=root/"initial-bundle.json"
+        bundle_call("--cabinet-export",root,policy,initial)
+        view=json.loads(initial.read_bytes())
+        assert len(view["events"])==1 and json.loads(view["events"][0])["id"]==e["id"]
+        assert set(view["blobs"])=={digest for p in pairs for digest in p}
+        bundle_call("--init",peer,auth)
+        bundle_call("--import",peer,initial)
+        assert json.loads(bundle_call("--status",peer))["active"]==[e["id"]]
+        server=start(root);new,_,_=login(a,alice["author"]);csrf=js(req("/api/me",cookie=new))["csrf"]
         assert req("/api/edit",{"csrf":csrf,"base":e["id"],"event":photo["edit"]},new)[0]==200
         assert req(path,cookie=new)[0]==404
         path="/api/media/"+edited["id"]+"/"+pair[1]
@@ -165,6 +189,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert req("/api/media/"+edited["id"]+"/"+p[1],cookie=new)[0]==200
         assert req("/api/delete",{"csrf":csrf,"base":edited["id"],"event":photo["deletion"]},new)[0]==200
         assert req(path,cookie=new)[0]==404
+        stop(server);server=None
+        export_policy([edited["id"]])
+        bundle_call("--cabinet-export",root,policy,root/"obsolete.json",ok=False)
+        export_policy([], [json.loads(photo["deletion"])["id"]])
+        delete_bundle=root/"delete-bundle.json"
+        bundle_call("--cabinet-export",root,policy,delete_bundle)
+        assert not json.loads(delete_bundle.read_bytes())["blobs"]
+        bundle_call("--import",peer,delete_bundle)
+        assert json.loads(bundle_call("--status",peer))["active"]==[]
+        bundle_call("--import",peer,initial)
+        assert json.loads(bundle_call("--status",peer))["active"]==[]
         for p in (a,b):p.stdin.close();assert p.wait(timeout=10)==0
     finally:stop(a);stop(b);stop(server)
 print("R3H2 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, revision conflicts, signed deletion, stale replay, logout, restart, staged photos, owner-only media, preserved gallery and signed deletion.")
