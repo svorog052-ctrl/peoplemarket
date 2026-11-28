@@ -79,7 +79,7 @@ with tempfile.TemporaryDirectory() as root:
     try:
         cookie,key=account()
         csrf=csrf_for(cookie)
-        data={"csrf":csrf,"title":"Persistent bicycle","city":"Test city","price":"1200","currency":"RUB","description":"Synthetic only","photo":base64.b64encode(png()).decode()}
+        data={"csrf":csrf,"title":"Persistent bicycle","city":"Test city","price":"1200","currency":"RUB","category":"sport","description":"Synthetic only","photo":base64.b64encode(png()).decode()}
         assert request("/seller/create",data,cookie)[0]==303
         _,_,body=request("/seller",cookie=cookie)
         id=re.search(rb'/seller/edit/([0-9a-f]{64})',body).group(1).decode()
@@ -87,6 +87,17 @@ with tempfile.TemporaryDirectory() as root:
         photo_url=re.search(rb'src="(/media/[0-9a-f]{64}/[0-9a-f]{64})"',detail).group(1).decode()
         status,_,photo=request(photo_url)
         assert status==200 and photo[:2]==b"\xff\xd8"
+        assert b'/seller/favorite/' in detail
+        assert b'Persistent bicycle' in request("/?q=bicycle&city=Test&cat=sport&currency=RUB&min=1000&max=1300&sort=price-asc")[2]
+        assert b'Persistent bicycle' not in request("/?cat=home")[2]
+        assert request("/?min=1300&max=1000&currency=RUB")[0]==400
+        assert request("/?q=bicycle&q=other")[0]==400
+        assert request("/seller/favorite/"+id,{"csrf":"invalid"},cookie)[0]==403
+        assert request("/seller/favorite/"+id,{"csrf":csrf},cookie)[0]==303
+        assert request("/seller/favorite/"+id,{"csrf":csrf},cookie)[0]==303
+        favorites=request("/seller/favorites",cookie=cookie)[2]
+        assert favorites.count(b'/seller/unfavorite/')==1
+        favorite_id=re.search(rb'/seller/unfavorite/([0-9]+)',favorites).group(1).decode()
     finally:stop(p)
     dbroot=Path(root)/"target/persistent-lab"
     with closing(sqlite3.connect(dbroot/"meta.db")) as db:
@@ -103,10 +114,20 @@ with tempfile.TemporaryDirectory() as root:
         assert request("/seller/login",{"recovery":"0"*64})[0]==403
         other,otherkey=account()
         assert request("/seller/edit/"+id,cookie=other)[0]==404
+        assert b'Persistent bicycle' not in request("/seller/favorites",cookie=other)[2]
+        assert request("/seller/unfavorite/"+favorite_id,{"csrf":csrf_for(other)},other)[0]==409
         recovered=login(key)
         assert request("/seller/edit/"+id,cookie=recovered)[0]==200
         csrf=csrf_for(recovered)
-        assert request("/seller/delete/"+id,{"csrf":csrf},recovered)[0]==303
+        assert b'Persistent bicycle' in request("/seller/favorites",cookie=recovered)[2]
+        data.update({"csrf":csrf,"price":"1250"})
+        data.pop("photo")
+        assert request("/seller/edit/"+id,data,recovered)[0]==303
+        new_id=re.search(rb'/seller/edit/([0-9a-f]{64})',request("/seller",cookie=recovered)[2]).group(1).decode()
+        assert new_id!=id
+        favorites=request("/seller/favorites",cookie=recovered)[2]
+        assert new_id.encode() in favorites and b'1250 RUB' in favorites
+        assert request("/seller/delete/"+new_id,{"csrf":csrf},recovered)[0]==303
         assert request("/listing/"+id)[0]==404
         assert request(photo_url)[0]==404
     finally:stop(p)
@@ -116,5 +137,8 @@ with tempfile.TemporaryDirectory() as root:
         assert request(photo_url)[0]==404
         recovered=login(key)
         assert b'/seller/delete/' not in request("/seller",cookie=recovered)[2]
+        assert b'/seller/unfavorite/' in request("/seller/favorites",cookie=recovered)[2]
+        assert request("/seller/unfavorite/"+favorite_id,{"csrf":csrf_for(recovered)},recovered)[0]==303
+        assert b'/seller/unfavorite/' not in request("/seller/favorites",cookie=recovered)[2]
     finally:stop(p)
-print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, no persisted secret.")
+print("Persistent lab smoke passed: 3 starts, account recovery, owner isolation, durable photo and deletion, filters, favorites, owner isolation, no persisted secret.")

@@ -10,7 +10,7 @@ impl LabMeta {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
-        conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS accounts (pubkey TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS approvals (main TEXT NOT NULL, thumb TEXT NOT NULL, PRIMARY KEY(main,thumb)); CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY);")?;
+        conn.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS accounts (pubkey TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS approvals (main TEXT NOT NULL, thumb TEXT NOT NULL, PRIMARY KEY(main,thumb)); CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS favorites (id INTEGER PRIMARY KEY AUTOINCREMENT,owner TEXT NOT NULL,author TEXT NOT NULL,ident TEXT NOT NULL,UNIQUE(owner,author,ident));")?;
         Ok(Self { conn })
     }
     pub fn register(&mut self, public: &str) -> Result<bool> {
@@ -67,6 +67,38 @@ impl LabMeta {
             });
         }
         Ok(a)
+    }
+    pub fn add_favorite(&mut self, owner: &str, author: &str, ident: &str) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO favorites(owner,author,ident) VALUES(?1,?2,?3)",
+            params![owner, author, ident],
+        )?;
+        let n: i64 = tx.query_row(
+            "SELECT count(*) FROM favorites WHERE owner=?1",
+            [owner],
+            |r| r.get(0),
+        )?;
+        if n > 100 {
+            return Ok(false);
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+    pub fn remove_favorite(&self, owner: &str, id: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM favorites WHERE owner=?1 AND id=?2",
+            params![owner, id],
+        )? == 1)
+    }
+    pub fn favorites(&self, owner: &str) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,author,ident FROM favorites WHERE owner=?1 ORDER BY id DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([owner], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
     pub fn seeded(&self) -> Result<bool> {
         Ok(self.conn.query_row(

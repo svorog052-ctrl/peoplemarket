@@ -35,11 +35,15 @@ pub struct ValidatedListing {
     event: Event,
     identifier: String,
     photos: Vec<PhotoRef>,
+    category: crate::Category,
 }
 
 impl ValidatedListing {
     pub fn event(&self) -> &Event {
         &self.event
+    }
+    pub fn category(&self) -> crate::Category {
+        self.category
     }
     pub fn photos(&self) -> &[PhotoRef] {
         &self.photos
@@ -114,6 +118,7 @@ fn singleton(name: &str) -> Option<&'static str> {
         "price" => Some("price"),
         "published_at" => Some("published_at"),
         "summary" => Some("summary"),
+        "pm-category" => Some("pm-category"),
         _ => None,
     }
 }
@@ -206,6 +211,13 @@ pub fn validate_received_json(
         }
     }
 
+    let category = match fields.get("pm-category") {
+        None => crate::Category::Other,
+        Some(v) if v.len() == 2 => {
+            crate::Category::parse(&v[1]).ok_or(InvalidField("pm-category"))?
+        }
+        _ => return Err(InvalidField("pm-category")),
+    };
     event.verify().map_err(|_| BadSignature)?;
     let identifier = identifier[1].clone();
     let photos = parse_photos(&event)?;
@@ -213,5 +225,6 @@ pub fn validate_received_json(
         event,
         identifier,
         photos,
+        category,
     })
 }

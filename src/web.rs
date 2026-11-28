@@ -54,6 +54,7 @@ pub struct CatalogWeb<'a> {
     media: &'a MirroredMedia,
     approved: &'a ApprovedPhotos,
     seller_nav: bool,
+    favorites: bool,
 }
 fn escape(s: &str) -> String {
     let mut out = String::new();
@@ -97,11 +98,99 @@ fn tag<'a>(e: &'a Event, name: &str, index: usize) -> &'a str {
         .map(String::as_str)
         .unwrap_or("")
 }
-fn page(title: &str, query: &str, content: &str) -> String {
+fn filter_form(f: &crate::CatalogFilter) -> String {
+    use crate::{Category, SortOrder};
+    let mut cats = String::from("<option value=\"\">Все категории</option>");
+    for cat in Category::ALL {
+        let _ = write!(
+            cats,
+            "<option value=\"{}\"{}>{}</option>",
+            cat.code(),
+            if f.category == Some(cat) {
+                " selected"
+            } else {
+                ""
+            },
+            cat.label()
+        );
+    }
+    let mut sorts = String::new();
+    for (code, label, sort) in [
+        ("relevance", "По релевантности", SortOrder::Relevance),
+        ("newest", "Сначала новые", SortOrder::Newest),
+        ("price-asc", "Сначала дешевле", SortOrder::PriceAsc),
+        ("price-desc", "Сначала дороже", SortOrder::PriceDesc),
+    ] {
+        let _ = write!(
+            sorts,
+            "<option value=\"{code}\"{}>{label}</option>",
+            if f.sort == sort { " selected" } else { "" }
+        );
+    }
+    let num = |n: Option<u64>| n.map(|v| v.to_string()).unwrap_or_default();
     format!(
-        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{} · PeopleMarket</title><link rel="stylesheet" href="/style.css"></head><body><header><div class="top"><a href="/" class="brand">People<span>Market</span></a><span class="pill">Открытая торговая сеть</span></div></header><main><div class="notice">Локальная демонстрация · Только тестовые объявления · Продажи недоступны</div><form action="/" method="get" class="search"><label class="sr" for="q">Поиск объявлений</label><input id="q" name="q" value="{}" placeholder="Что вы ищете?" maxlength="256"><button>Найти</button></form>{}</main><footer>PeopleMarket · Бесплатные объявления, прозрачный поиск. Подпись подтверждает автора события, но не личность продавца.</footer></body></html>"#,
+        r#"<form action="/" method="get" class="catalog-filter"><div class="search"><label class="sr" for="q">Поиск объявлений</label><input id="q" name="q" value="{}" placeholder="Что вы ищете?" maxlength="256"><button>Найти</button></div><div class="filters"><label>Категория<select name="cat">{cats}</select></label><label>Город<input name="city" value="{}" maxlength="120" placeholder="Любой город"></label><label>Валюта<input name="currency" value="{}" maxlength="3" pattern="[A-Z]{{3}}" placeholder="RUB"></label><label>Цена от<input type="number" min="0" max="999999999999" name="min" value="{}"></label><label>Цена до<input type="number" min="0" max="999999999999" name="max" value="{}"></label><label>Сортировка<select name="sort">{sorts}</select></label></div><p class="filter-hint">Для сортировки и фильтра по цене укажите валюту. <a href="/">Сбросить фильтры</a></p></form>"#,
+        escape(&f.query),
+        escape(&f.city),
+        escape(f.currency.as_deref().unwrap_or("")),
+        num(f.min_price),
+        num(f.max_price)
+    )
+}
+fn parse_filter(query: &str) -> Option<crate::CatalogFilter> {
+    use crate::{CatalogFilter, Category, SortOrder};
+    let mut f = CatalogFilter::default();
+    let mut seen = HashSet::new();
+    if query.is_empty() {
+        return Some(f);
+    }
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=')?;
+        if !seen.insert(key) {
+            return None;
+        }
+        let v = query_decode(value)?;
+        let number = |s: &str| -> Option<Option<u64>> {
+            if s.is_empty() {
+                Some(None)
+            } else if s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()) {
+                Some(Some(s.parse().ok()?))
+            } else {
+                None
+            }
+        };
+        match key {
+            "q" => f.query = v,
+            "city" => f.city = v,
+            "cat" => {
+                f.category = if v.is_empty() {
+                    None
+                } else {
+                    Some(Category::parse(&v)?)
+                }
+            }
+            "currency" => f.currency = if v.is_empty() { None } else { Some(v) },
+            "min" => f.min_price = number(&v)?,
+            "max" => f.max_price = number(&v)?,
+            "sort" => {
+                f.sort = match v.as_str() {
+                    "relevance" | "" => SortOrder::Relevance,
+                    "newest" => SortOrder::Newest,
+                    "price-asc" => SortOrder::PriceAsc,
+                    "price-desc" => SortOrder::PriceDesc,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(f)
+}
+fn page(title: &str, filters: &crate::CatalogFilter, content: &str) -> String {
+    format!(
+        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{} · PeopleMarket</title><link rel="stylesheet" href="/style.css"></head><body><header><div class="top"><a href="/" class="brand">People<span>Market</span></a><span class="pill">Открытая торговая сеть</span></div></header><main><div class="notice">Локальная демонстрация · Только тестовые объявления · Продажи недоступны</div>{}{}</main><footer>PeopleMarket · Бесплатные объявления, прозрачный поиск. Подпись подтверждает автора события, но не личность продавца.</footer></body></html>"#,
         escape(title),
-        escape(query),
+        filter_form(filters),
         content
     )
 }
@@ -117,14 +206,19 @@ impl<'a> CatalogWeb<'a> {
             media,
             approved,
             seller_nav: false,
+            favorites: false,
         }
     }
     pub fn with_seller_nav(mut self) -> Self {
         self.seller_nav = true;
         self
     }
-    fn page(&self, title: &str, query: &str, content: &str) -> String {
-        let html = page(title, query, content);
+    pub fn with_favorites(mut self, enabled: bool) -> Self {
+        self.favorites = enabled;
+        self
+    }
+    fn page(&self, title: &str, filters: &crate::CatalogFilter, content: &str) -> String {
+        let html = page(title, filters, content);
         if self.seller_nav {
             html.replace("<span class=\"pill\">", "<a class=\"seller-nav\" href=\"/seller\">Кабинет продавца</a><span class=\"pill\">")
         } else {
@@ -145,18 +239,10 @@ impl<'a> CatalogWeb<'a> {
                 WebResponse::new(200, "text/css; charset=utf-8", CSS.as_bytes().to_vec())
             }
             "/" => {
-                let q = if query.is_empty() {
-                    String::new()
-                } else if let Some(q) = query
-                    .strip_prefix("q=")
-                    .filter(|s| !s.contains('&'))
-                    .and_then(query_decode)
-                {
-                    q
-                } else {
-                    return WebResponse::error(400, "Некорректный поиск");
+                let Some(f) = parse_filter(query) else {
+                    return WebResponse::error(400, "Некорректный фильтр");
                 };
-                self.catalog(&q)
+                self.catalog(&f)
             }
             _ if query.is_empty() && path.starts_with("/listing/") => self.detail(&path[9..]),
             _ if query.is_empty() && path.starts_with("/media/") => {
@@ -179,12 +265,9 @@ impl<'a> CatalogWeb<'a> {
             })
             .unwrap_or_default()
     }
-    fn catalog(&self, q: &str) -> WebResponse {
-        let result = if q.trim().is_empty() {
-            self.db.active_list(60)
-        } else {
-            self.db.search(q, 60)
-        };
+    fn catalog(&self, f: &crate::CatalogFilter) -> WebResponse {
+        let q = &f.query;
+        let result = self.db.filtered(f, 60);
         let events = match result {
             Ok(v) => v,
             Err(StoreError::InvalidSearch) => return WebResponse::error(400, "Некорректный поиск"),
@@ -198,6 +281,9 @@ impl<'a> CatalogWeb<'a> {
         for e in events {
             let id = e.id.to_hex();
             let title = escape(tag(&e, "title", 1));
+            let category = crate::Category::parse(tag(&e, "pm-category", 1))
+                .unwrap_or_default()
+                .label();
             let photo = self.refs(&e).into_iter().next();
             let visual = if let Some(p) = photo {
                 format!(
@@ -208,13 +294,13 @@ impl<'a> CatalogWeb<'a> {
             } else {
                 "<div class=\"placeholder\">Нет фото</div>".into()
             };
-            let _=write!(html,"<article class=\"card\"><a href=\"/listing/{id}\">{visual}<div class=\"info\"><strong class=\"price\">{} {}</strong><h3>{title}</h3><p>{}</p><small>Подписанное объявление</small></div></a></article>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)));
+            let _=write!(html,"<article class=\"card\"><a href=\"/listing/{id}\">{visual}<div class=\"info\"><strong class=\"price\">{} {}</strong><h3>{title}</h3><p>{}</p><small>{category} · Подписанное объявление</small></div></a></article>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)));
         }
         html.push_str("</section>");
         if !html.contains("<article") {
             html.push_str("<p class=\"empty\">Ничего не найдено. Попробуйте другое слово. <a href=\"/\">Все объявления</a></p>");
         }
-        WebResponse::html(self.page("Каталог", q, &html))
+        WebResponse::html(self.page("Каталог", f, &html))
     }
     fn detail(&self, id: &str) -> WebResponse {
         let e = match self.db.active_by_id(id) {
@@ -223,6 +309,9 @@ impl<'a> CatalogWeb<'a> {
             Err(_) => return WebResponse::error(500, "Каталог недоступен"),
         };
         let title = escape(tag(&e, "title", 1));
+        let category = crate::Category::parse(tag(&e, "pm-category", 1))
+            .unwrap_or_default()
+            .label();
         let mut photos = String::new();
         for p in self.refs(&e) {
             let _ = write!(
@@ -235,8 +324,13 @@ impl<'a> CatalogWeb<'a> {
         if photos.is_empty() {
             photos.push_str("<div class=\"placeholder\">Нет фото</div>");
         }
-        let html=format!("<a class=\"back\" href=\"/\">← Все объявления</a><section class=\"detail\"><div class=\"gallery\">{photos}</div><div><h1>{title}</h1><strong class=\"price\">{} {}</strong><p>{}</p><p class=\"description\">{}</p><p class=\"trust\">Криптографическая подпись проверена. Личность и товар не проверены.</p></div></section>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)),escape(&e.content));
-        WebResponse::html(self.page("Объявление", "", &html))
+        let html=format!("<a class=\"back\" href=\"/\">← Все объявления</a><section class=\"detail\"><div class=\"gallery\">{photos}</div><div><h1>{title}</h1><strong class=\"price\">{} {}</strong><p>{}</p><p class=\"notice\">{category}</p><p class=\"description\">{}</p><p class=\"trust\">Криптографическая подпись проверена. Личность и товар не проверены.</p></div></section>",escape(tag(&e,"price",1)),escape(tag(&e,"price",2)),escape(tag(&e,"location",1)),escape(&e.content));
+        let html = if self.favorites {
+            format!("{html}<p><a class=\"seller-nav\" href=\"/seller/favorite/{id}\">В избранное</a> · <a href=\"/seller/favorites\">Моё избранное</a></p>")
+        } else {
+            html
+        };
+        WebResponse::html(self.page("Объявление", &crate::CatalogFilter::default(), &html))
     }
     fn photo(&self, id: &str, hash: &str) -> WebResponse {
         let Ok(blob) = BlobId::parse(hash) else {

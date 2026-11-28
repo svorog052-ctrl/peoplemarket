@@ -2,8 +2,8 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use nostr::prelude::*;
 use peoplemarket_core::{
-    prepare_photo, ApprovedPhotos, CatalogWeb, ListingDraft, MirroredMedia, PersistentCatalog,
-    SellerDesk, SellerError, WebResponse,
+    prepare_photo, ApprovedPhotos, CatalogWeb, Category, ListingDraft, MirroredMedia,
+    PersistentCatalog, SellerDesk, SellerError, WebResponse,
 };
 use std::{
     collections::HashMap,
@@ -128,8 +128,21 @@ fn form(e: Option<&Event>, csrf: &str) -> String {
             "Новое объявление",
         ),
     };
+    let category = e
+        .and_then(|e| Category::parse(tag(e, "pm-category", 1)))
+        .unwrap_or_default();
+    let mut category_options = String::new();
+    for c in Category::ALL {
+        let _ = write!(
+            category_options,
+            "<option value=\"{}\"{}>{}</option>",
+            c.code(),
+            if category == c { " selected" } else { "" },
+            c.label()
+        );
+    }
     format!(
-        r#"<section class="seller-panel"><h2>{heading}</h2><form class="listing-form" action="{action}" method="post"><input type="hidden" name="csrf" value="{csrf}"><label>Название<input name="title" maxlength="120" required value="{}"></label><label>Город<input name="city" maxlength="120" required value="{}"></label><div class="form-row"><label>Цена (целое число)<input name="price" type="number" min="0" max="999999999999" step="1" required value="{}"></label><label>Валюта<input name="currency" maxlength="3" pattern="[A-Z]{{3}}" required value="{}"></label></div><label>Описание<textarea name="description" rows="5" maxlength="4000">{}</textarea></label><label>Тестовое фото (необязательно, до 1 МБ)<input type="file" name="picture" accept="image/jpeg,image/png,image/webp"></label><p class="notice">При редактировании без нового фото сохраняется предыдущее.</p><button class="primary" type="submit">Сохранить</button><p role="status" aria-live="polite"></p></form></section>"#,
+        r#"<section class="seller-panel"><h2>{heading}</h2><form class="listing-form" action="{action}" method="post"><input type="hidden" name="csrf" value="{csrf}"><label>Название<input name="title" maxlength="120" required value="{}"></label><label>Категория<select name="category">{category_options}</select></label><label>Город<input name="city" maxlength="120" required value="{}"></label><div class="form-row"><label>Цена (целое число)<input name="price" type="number" min="0" max="999999999999" step="1" required value="{}"></label><label>Валюта<input name="currency" maxlength="3" pattern="[A-Z]{{3}}" required value="{}"></label></div><label>Описание<textarea name="description" rows="5" maxlength="4000">{}</textarea></label><label>Тестовое фото (необязательно, до 1 МБ)<input type="file" name="picture" accept="image/jpeg,image/png,image/webp"></label><p class="notice">При редактировании без нового фото сохраняется предыдущее.</p><button class="primary" type="submit">Сохранить</button><p role="status" aria-live="polite"></p></form></section>"#,
         esc(title),
         esc(city),
         esc(price),
@@ -223,7 +236,7 @@ fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
         return Some(map);
     }
     for part in raw.split('&') {
-        if map.len() >= 8 {
+        if map.len() >= 9 {
             return None;
         }
         let (k, v) = part.split_once('=')?;
@@ -240,6 +253,7 @@ fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
                 | "photo"
                 | "picture"
                 | "recovery"
+                | "category"
         ) || map.insert(k, v).is_some()
         {
             return None;
@@ -313,16 +327,24 @@ impl Lab {
                 body: SCRIPT.as_bytes().to_vec(),
             });
         }
-        if path != "/seller" && !path.starts_with("/seller/edit/") {
+        if path != "/seller"
+            && !path.starts_with("/seller/edit/")
+            && path != "/seller/favorites"
+            && !path.starts_with("/seller/favorite/")
+        {
             return Reply::web(
                 CatalogWeb::new(&self.db, &self.media, &self.approved)
                     .with_seller_nav()
+                    .with_favorites(self.meta.is_some())
                     .get(path),
             );
         }
         let session = session_id(req).and_then(|id| self.sessions.get(&id));
         let Some(s) = session else {
             if path != "/seller" {
+                if path == "/seller/favorites" || path.starts_with("/seller/favorite/") {
+                    return Reply::html(page("<section class=\"seller-panel\"><h1>Избранное</h1><p>Войдите в постоянный аккаунт.</p><a class=\"seller-nav\" href=\"/seller\">Войти в кабинет</a></section>"));
+                }
                 return Reply::text(403, "Откройте тестовый кабинет.");
             }
             if self.meta.is_some() {
@@ -334,6 +356,51 @@ impl Lab {
                 r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте временный тестовый аккаунт. Он действует только в этом браузере до завершения процесса.</p><form action="/seller/new" method="post"><button class="primary">Создать тестовый аккаунт</button></form></section>"#,
             ));
         };
+        if path == "/seller/favorites" || path.starts_with("/seller/favorite/") {
+            let Some(meta) = &self.meta else {
+                return Reply::text(404, "Избранное доступно в постоянной версии.");
+            };
+            let mut html=String::from("<section class=\"seller-panel\"><h1>Избранное</h1><p><a href=\"/seller\">Мой кабинет</a> · <a href=\"/\">Каталог</a></p>");
+            if let Some(id) = path.strip_prefix("/seller/favorite/") {
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                let _=write!(html,"<p>{}</p><form method=\"post\" action=\"/seller/favorite/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button class=\"primary\">Добавить в избранное</button></form>",esc(tag(&e,"title",1)),s.csrf);
+            } else {
+                let favorites = match meta.favorites(&s.desk.author().to_hex()) {
+                    Ok(v) => v,
+                    Err(_) => return Reply::text(500, "Избранное недоступно."),
+                };
+                if favorites.is_empty() {
+                    html.push_str("<p>Пока нет избранных объявлений.</p>");
+                }
+                for (id, author, ident) in favorites {
+                    let Ok(author) = PublicKey::parse(&author) else {
+                        return Reply::text(500, "Избранное недоступно.");
+                    };
+                    let event = match self.db.active_by_address(author, &ident) {
+                        Ok(v) => v,
+                        Err(_) => return Reply::text(500, "Каталог недоступен."),
+                    };
+                    let title = if let Some(e) = event {
+                        format!(
+                            "<a href=\"/listing/{}\">{}</a><p>{} {}</p>",
+                            e.id.to_hex(),
+                            esc(tag(&e, "title", 1)),
+                            esc(tag(&e, "price", 1)),
+                            esc(tag(&e, "price", 2))
+                        )
+                    } else {
+                        "<span>Объявление больше недоступно</span>".into()
+                    };
+                    let _=write!(html,"<article class=\"seller-item\"><div>{title}</div><form method=\"post\" action=\"/seller/unfavorite/{id}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Убрать</button></form></article>",s.csrf);
+                }
+            }
+            html.push_str("</section>");
+            return Reply::html(page(&html));
+        }
         if let Some(id) = path.strip_prefix("/seller/edit/") {
             return match s.desk.get(&self.db, id) {
                 Ok(e) if tag(&e, "status", 1) != "sold" => {
@@ -348,6 +415,11 @@ impl Lab {
             Err(e) => return seller_error(e),
         };
         let mut html=format!("<section class=\"seller-panel\"><h1>Мои объявления</h1><p class=\"notice\">Тестовый ключ: {}…</p><form action=\"/seller/logout\" method=\"post\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><button>Завершить тестовую сессию</button></form>",&s.desk.author().to_hex()[..12],s.csrf);
+        if self.meta.is_some() {
+            html.push_str(
+                "<p><a class=\"seller-nav\" href=\"/seller/favorites\">Моё избранное</a></p>",
+            );
+        }
         if events.is_empty() {
             html.push_str("<p>У вас пока нет объявлений.</p>");
         }
@@ -461,6 +533,41 @@ impl Lab {
                 "pm_seller_v2=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
             ));
         }
+        if path.starts_with("/seller/favorite/") || path.starts_with("/seller/unfavorite/") {
+            if f.len() != 1 {
+                return Reply::text(400, "Некорректная форма.");
+            }
+            let Some(meta) = self.meta.as_mut() else {
+                return Reply::text(404, "Избранное недоступно.");
+            };
+            let owner = s.desk.author().to_hex();
+            let result = if let Some(id) = path.strip_prefix("/seller/favorite/") {
+                let e = match self.db.active_by_id(id) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return Reply::text(404, "Объявление недоступно."),
+                    Err(_) => return Reply::text(500, "Каталог недоступен."),
+                };
+                meta.add_favorite(&owner, &e.pubkey.to_hex(), tag(&e, "d", 1))
+            } else {
+                let Some(id) = path
+                    .strip_prefix("/seller/unfavorite/")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .filter(|v| *v > 0)
+                else {
+                    return Reply::text(400, "Некорректный идентификатор.");
+                };
+                meta.remove_favorite(&owner, id)
+            };
+            return match result {
+                Ok(true) => {
+                    let mut r = Reply::redirect(None);
+                    r.location = Some("/seller/favorites");
+                    r
+                }
+                Ok(false) => Reply::text(409, "Лимит избранного или запись недоступна."),
+                Err(_) => Reply::text(500, "Избранное недоступно."),
+            };
+        }
         if self.mutations >= 160 {
             return Reply::text(429, "Лимит операций тестового сервера.");
         }
@@ -495,6 +602,13 @@ impl Lab {
         }
         let Some(d) = draft(&f) else {
             return Reply::text(400, "Проверьте поля объявления.");
+        };
+        let category = match f.get("category") {
+            Some(c) => match Category::parse(c) {
+                Some(c) => Some(c),
+                None => return Reply::text(400, "Некорректная категория."),
+            },
+            None => None,
         };
         // "picture" is present only in no-JS form submissions; never accept an arbitrary path.
         if f.get("picture").is_some_and(|v| !v.is_empty()) {
@@ -531,9 +645,16 @@ impl Lab {
             }
         }
         let r = if let Some(id) = edit {
-            s.desk.edit(&mut self.db, id, d, manifest.as_ref(), now())
+            s.desk
+                .edit_categorized(&mut self.db, id, d, manifest.as_ref(), category, now())
         } else {
-            s.desk.create(&mut self.db, d, manifest.as_ref(), now())
+            s.desk.create_categorized(
+                &mut self.db,
+                d,
+                manifest.as_ref(),
+                category.unwrap_or_default(),
+                now(),
+            )
         };
         match r {
             Ok(_) => {
@@ -591,7 +712,7 @@ fn seed(lab: &mut Lab) -> Result<()> {
             meta.record_photo(&m)?;
         }
         lab.approved.approve(&p);
-        seller.create(
+        seller.create_categorized(
             &mut lab.db,
             ListingDraft {
                 id: String::new(),
@@ -604,6 +725,14 @@ fn seed(lab: &mut Lab) -> Result<()> {
                 currency: "RUB".into(),
             },
             Some(&m),
+            [
+                Category::Sport,
+                Category::Electronics,
+                Category::Home,
+                Category::Home,
+                Category::Electronics,
+                Category::Home,
+            ][i],
             now(),
         )?;
     }

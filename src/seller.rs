@@ -80,6 +80,7 @@ struct Revision<'a> {
     draft: ListingDraft,
     photos: &'a [PhotoRef],
     status: &'a str,
+    category: crate::Category,
     published: u64,
     time: u64,
     now: u64,
@@ -115,6 +116,7 @@ impl SellerDesk {
             Tag::parse(["location", d.city.as_str()]),
             Tag::parse(["price", price.as_str(), d.currency.as_str()]),
             Tag::parse(["status", r.status]),
+            Tag::parse(["pm-category", r.category.code()]),
             Tag::parse(["published_at", published.as_str()]),
         ]
         .into_iter()
@@ -137,8 +139,18 @@ impl SellerDesk {
     pub fn create(
         &mut self,
         db: &mut PersistentCatalog,
+        draft: ListingDraft,
+        photo: Option<&PhotoManifest>,
+        now: u64,
+    ) -> Result<Event, SellerError> {
+        self.create_categorized(db, draft, photo, crate::Category::Other, now)
+    }
+    pub fn create_categorized(
+        &mut self,
+        db: &mut PersistentCatalog,
         mut draft: ListingDraft,
         photo: Option<&PhotoManifest>,
+        category: crate::Category,
         now: u64,
     ) -> Result<Event, SellerError> {
         if self.created >= 20 || db.owned_identity_count(self.author())? >= 20 {
@@ -150,6 +162,7 @@ impl SellerDesk {
             draft,
             photos: &photos,
             status: "active",
+            category,
             published: now,
             time: now,
             now,
@@ -164,8 +177,19 @@ impl SellerDesk {
         &mut self,
         db: &mut PersistentCatalog,
         id: &str,
+        draft: ListingDraft,
+        photo: Option<&PhotoManifest>,
+        now: u64,
+    ) -> Result<Event, SellerError> {
+        self.edit_categorized(db, id, draft, photo, None, now)
+    }
+    pub fn edit_categorized(
+        &mut self,
+        db: &mut PersistentCatalog,
+        id: &str,
         mut draft: ListingDraft,
         photo: Option<&PhotoManifest>,
+        category: Option<crate::Category>,
         now: u64,
     ) -> Result<Event, SellerError> {
         let old = self.get(db, id)?;
@@ -186,6 +210,7 @@ impl SellerDesk {
         let e = self.sign(Revision {
             draft,
             photos,
+            category: category.unwrap_or(v.category()),
             status: "active",
             published,
             time: revision_time(&old, now)?,
@@ -213,6 +238,7 @@ impl SellerDesk {
         let e = self.sign(Revision {
             draft: draft_from(&old)?,
             photos: v.photos(),
+            category: v.category(),
             status: "sold",
             published,
             time: revision_time(&old, now)?,

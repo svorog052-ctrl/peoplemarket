@@ -442,6 +442,116 @@ impl PersistentCatalog {
             None => Ok(None),
         }
     }
+    pub fn active_by_address(
+        &self,
+        author: PublicKey,
+        ident: &str,
+    ) -> Result<Option<Event>, StoreError> {
+        if !clean_id(ident) {
+            return Ok(None);
+        }
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json FROM heads WHERE author=?1 AND ident=?2 AND active=1",
+                params![author.to_hex(), ident],
+                |r| r.get(0),
+            )
+            .optional()?;
+        json.map(|j| {
+            let e = Event::from_json(j).map_err(|_| StoreError::Schema)?;
+            e.verify().map_err(|_| StoreError::Schema)?;
+            Ok(e)
+        })
+        .transpose()
+    }
+    /// Filter before limiting results. Integer bounds compare exact decimal strings; price sorting requires a currency.
+    pub fn filtered(
+        &self,
+        f: &crate::CatalogFilter,
+        limit: usize,
+    ) -> Result<Vec<Event>, StoreError> {
+        use crate::SortOrder;
+        if limit == 0
+            || limit > 100
+            || f.min_price.is_some_and(|v| v > 999999999999)
+            || f.max_price.is_some_and(|v| v > 999999999999)
+            || matches!((f.min_price,f.max_price),(Some(a),Some(b)) if a>b)
+        {
+            return Err(StoreError::InvalidSearch);
+        }
+        let currency = f.currency.as_deref();
+        if currency.is_some_and(|c| c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase()))
+            || (currency.is_none()
+                && (f.min_price.is_some()
+                    || f.max_price.is_some()
+                    || matches!(f.sort, SortOrder::PriceAsc | SortOrder::PriceDesc)))
+        {
+            return Err(StoreError::InvalidSearch);
+        }
+        let expr = |q: &str| -> Result<String, StoreError> {
+            if q.len() > 256 || q.chars().any(char::is_control) {
+                return Err(StoreError::InvalidSearch);
+            }
+            let tokens: Vec<_> = q.split_whitespace().collect();
+            if tokens.len() > 12 || tokens.iter().any(|t| !t.chars().any(char::is_alphanumeric)) {
+                return Err(StoreError::InvalidSearch);
+            }
+            Ok(tokens
+                .iter()
+                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(" AND "))
+        };
+        let q = expr(&f.query)?;
+        let city = expr(&f.city)?;
+        let expression = match (q.is_empty(), city.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => q,
+            (true, false) => format!("city : ({city})"),
+            (false, false) => format!("({q}) AND city : ({city})"),
+        };
+        let (from, search, rank) = if expression.is_empty() {
+            ("heads", "?1 IS NOT NULL", "heads.created DESC")
+        } else {
+            (
+                "search_index JOIN heads ON heads.rowid=search_index.rowid",
+                "search_index MATCH ?1",
+                "bm25(search_index),heads.created DESC",
+            )
+        };
+        let price="(SELECT json_extract(value,'$[1]') FROM json_each(heads.json,'$.tags') WHERE json_extract(value,'$[0]')='price' LIMIT 1)";
+        let curr="(SELECT json_extract(value,'$[2]') FROM json_each(heads.json,'$.tags') WHERE json_extract(value,'$[0]')='price' LIMIT 1)";
+        let category="coalesce((SELECT json_extract(value,'$[1]') FROM json_each(heads.json,'$.tags') WHERE json_extract(value,'$[0]')='pm-category' LIMIT 1),'other')";
+        let exact=format!("(printf('%012d',CAST({price} AS INTEGER)) || substr((CASE WHEN instr({price},'.')>0 THEN substr({price},instr({price},'.')+1) ELSE '' END)||'00000000',1,8))");
+        let order = match f.sort {
+            SortOrder::Relevance => rank.to_owned(),
+            SortOrder::Newest => "heads.created DESC".into(),
+            SortOrder::PriceAsc => format!("{exact} ASC,heads.created DESC"),
+            SortOrder::PriceDesc => format!("{exact} DESC,heads.created DESC"),
+        };
+        let sql=format!("SELECT heads.json FROM {from} WHERE heads.active=1 AND {search} AND (?2 IS NULL OR {category}=?2) AND (?3 IS NULL OR {curr}=?3) AND (?4 IS NULL OR {exact}>=?4) AND (?5 IS NULL OR {exact}<=?5) ORDER BY {order},heads.event_id ASC LIMIT ?6");
+        let bound = |n: u64| format!("{n:012}00000000");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                expression,
+                f.category.map(|c| c.code()),
+                currency,
+                f.min_price.map(bound),
+                f.max_price.map(bound),
+                limit as i64
+            ],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let e = Event::from_json(row?).map_err(|_| StoreError::Schema)?;
+            e.verify().map_err(|_| StoreError::Schema)?;
+            out.push(e);
+        }
+        Ok(out)
+    }
     /// Literal token search, not arbitrary FTS query syntax. Returns active signed claims only.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Event>, StoreError> {
         if query.len() > 256 || limit == 0 || limit > 100 {
