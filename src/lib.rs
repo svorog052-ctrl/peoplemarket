@@ -97,3 +97,9 @@ mod tests {
         assert!(d.sign(&Keys::generate()).is_err());
     }
 }
+
+mod store;
+pub use store::{PersistentCatalog, StoreError, StoreOutcome};
+
+mod relay;
+pub use relay::serve_local_connection;

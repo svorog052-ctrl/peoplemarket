@@ -1,0 +1,21 @@
+# R1B laboratory evidence — 2026-11-28
+
+Baseline 9e79e20. New code: src/store.rs, src/relay.rs, tests/r1b_store.rs, tests/r1b_relay.rs. No change to R1A cryptographic validation profile. New pinned dependencies: rusqlite 0.40.2 (bundled SQLite), serde_json 1.0.154, tungstenite 0.28.0.
+
+## Measured verification on DOM
+- Test-first runs failed because the new store/export/relay interfaces were absent.
+- The first complete network test failed because a deletion INSERT had four SQL placeholders and three parameters. Corrected the parameter list and reran the entire suite.
+- cargo test --locked: 4 R0 + 10 R1A + 6 R1B storage + 1 WebSocket integration = 21 passed, 0 failed. Network test completed in 0.22 s on loopback; this is total test duration, not a production latency percentile.
+- cargo clippy --locked --all-targets -- -D warnings and cargo fmt --check: exit 0.
+- Three different SQLite database files and three TCP/WebSocket loopback listeners: node B disconnected with stale data; node A accepted a new listing and author-owned deletion, rejected a forged event; node A disconnected; node C received the signed snapshot; node B reopened its original database and recovered from C; replay of the deleted listing was rejected.
+- Additional tests prove Unicode full-text search, sold listing exclusion, persistence on reopen, address and exact deletion, author isolation, atomic malformed deletion, paginated signed export, and duplicate/revision handling.
+
+## Current guarantees and limits
+Experimental local index only. SQLite schema v1, atomic transactions, fixed limits of 1,000 listing identities per author and 100,000 per database; 2,000 deletion targets and 2,000 signed deletion events per author, 200,000 each globally. These count limits are a bounded laboratory policy, not production quotas or a million-listing benchmark. Inactive/deleted heads still count; no eviction without an explicit anti-resurrection policy. No real rate limiter, adversarial concurrent connection testing, operator auth or Sybil defense. Search uses literal FTS5 tokens, maximum 100 results and signature recheck; no morphological/geo ranking.
+NIP-09 signed deletion requests are retained; address deletions suppress revisions up to their signed timestamp; exact deletions are scoped to the author's event ID. Newer address revisions may reappear. Exact-ID-only deletion cannot establish unseen older/newer address history at a fresh node: do not promise global convergence under incomplete history. Default future UI should issue an address deletion for a listing. Deleted bodies removed from logical heads/index, not guaranteed erased from storage backups/FTS remnants or other relays. No PII or real users.
+Export pages contain signed current/sold heads and deletion requests, ordered by ID; no hidden listing body or unsigned tombstone. Concurrent writes during pagination can cause missed events; repeat complete scans in a stable test dataset. No transactional multi-page snapshot or durable cursor protocol.
+The WebSocket layer accepts only loopback connections, one connection per invocation, 128 received messages and bounded frame/message sizes, timeouts. NIP-01 subset: EVENT/OK, one REQ with kinds 5 and/or 30402 plus limit <=100, EVENT/EOSE/CLOSED; no live subscriptions, TLS/WSS, general filters, automatic reconnect, cursor over network, background gossip, or production-ready relay. The integration test performs synchronization in the client explicitly; the three listeners are on one computer, not independent operators. An untrusted WebSocket JSON envelope is parsed by serde_json Value before event validation; strict raw envelope parsing and ambiguity checks remain required before external ingress.
+No PostgreSQL, million-listing test, 10k adversarial load, media or web app yet. No public deployment, real keys, external relays, payments, paid services or additional cloud model calls.
+
+## Next acceptance gate
+Use established Nostr relay implementations or complete protocol compatibility before external access. Add bounded automatic multi-relay sync with durable cursors, explicit acknowledgements, strict raw message validation, real independent operators, anti-abuse limits and fault/scale measurements. Then R1C media redundancy and PWA. Keep founder audit original local.
