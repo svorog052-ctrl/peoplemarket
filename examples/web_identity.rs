@@ -1,7 +1,8 @@
 //! R3G2 isolated web identity experiment; no existing accounts or private keys.
 use nostr::prelude::*;
 use peoplemarket_core::{
-    validate_received_json, BlobId, PersistentCatalog, PortableAuth, StoreOutcome,
+    prepare_photo, validate_received_json, BlobId, MirroredMedia, PersistentCatalog, PhotoRef,
+    PortableAuth, PreparedPhoto, StoreOutcome,
 };
 use serde_json::{json, Value};
 use std::{
@@ -45,18 +46,23 @@ fn cookie(r: &Request, name: &str) -> Option<String> {
     result
 }
 fn body(r: &mut Request) -> Result<Value> {
+    let limit = if r.url() == "/api/photo" {
+        1_400_000
+    } else {
+        150000
+    };
     if header(r, "Content-Type") != Some("application/json") {
         return Err("content type".into());
     }
     let n = header(r, "Content-Length")
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0 && *n <= 150000)
+        .filter(|n| *n > 0 && *n <= limit)
         .ok_or("body size")?;
     if r.body_length() != Some(n) {
         return Err("length".into());
     }
     let mut b = Vec::new();
-    r.as_reader().take(150001).read_to_end(&mut b)?;
+    r.as_reader().take((limit + 1) as u64).read_to_end(&mut b)?;
     if b.len() != n {
         return Err("length".into());
     }
@@ -65,7 +71,7 @@ fn body(r: &mut Request) -> Result<Value> {
 struct Reply {
     status: u16,
     kind: &'static str,
-    body: String,
+    body: Vec<u8>,
     cookies: Vec<String>,
 }
 impl Reply {
@@ -73,7 +79,7 @@ impl Reply {
         Self {
             status,
             kind: "application/json",
-            body: v.to_string(),
+            body: v.to_string().into_bytes(),
             cookies: vec![],
         }
     }
@@ -84,7 +90,7 @@ impl Reply {
         Self {
             status: 200,
             kind,
-            body: body.into(),
+            body: body.as_bytes().to_vec(),
             cookies: vec![],
         }
     }
@@ -105,17 +111,171 @@ struct Lab {
     sessions: HashMap<String, Session>,
     bindings: HashMap<String, (String, u64)>,
     db: PersistentCatalog,
+    media: MirroredMedia,
+    root: std::path::PathBuf,
+    pending: HashMap<String, Vec<PreparedPhoto>>,
+    uploads: usize,
 }
 impl Lab {
+    // A reference is usable only if the owner staged that exact pair in this
+    // session, or it is already bound to this owner's current base revision.
+    fn persist_gallery(
+        &self,
+        session: &Session,
+        photos: &[PhotoRef],
+        old: &[PhotoRef],
+    ) -> std::result::Result<(), u16> {
+        let staged = self.pending.get(&session.csrf);
+        let mut selected = Vec::new();
+        for p in photos {
+            if old
+                .iter()
+                .any(|o| o.main == p.main && o.thumbnail == p.thumbnail)
+            {
+                self.media
+                    .verify_replica_jpeg(&p.main)
+                    .map_err(|_| 503u16)?;
+                self.media
+                    .verify_replica_jpeg(&p.thumbnail)
+                    .map_err(|_| 503u16)?;
+            } else {
+                let Some(prepared) = staged.and_then(|v| {
+                    v.iter().find(|x| {
+                        x.manifest().main == p.main && x.manifest().thumbnail == p.thumbnail
+                    })
+                }) else {
+                    return Err(403);
+                };
+                selected.push(prepared);
+            }
+        }
+        // Conservative bound; existing deduplicated bytes can be counted twice.
+        let added = selected
+            .iter()
+            .map(|p| p.main_bytes().len() + p.thumbnail_bytes().len())
+            .sum::<usize>() as u64;
+        for dir in [&self.root.join("media-a"), &self.root.join("media-b")] {
+            let mut used = 0u64;
+            let mut files = 0usize;
+            for entry in std::fs::read_dir(dir).map_err(|_| 503u16)? {
+                let e = entry.map_err(|_| 503u16)?;
+                let m = std::fs::symlink_metadata(e.path()).map_err(|_| 503u16)?;
+                if !m.file_type().is_file()
+                    || BlobId::parse(&e.file_name().to_string_lossy()).is_err()
+                {
+                    return Err(503);
+                }
+                used = used.checked_add(m.len()).ok_or(429u16)?;
+                files += 1;
+            }
+            if used.saturating_add(added) > 64 * 1024 * 1024 || files + selected.len() * 2 > 4096 {
+                return Err(429);
+            }
+        }
+        for p in selected {
+            self.media.store_photo(p).map_err(|_| 503u16)?;
+        }
+        Ok(())
+    }
+    fn photo(&mut self, s: &Session, v: &Value) -> Reply {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let Some(raw) = v
+            .get("photo")
+            .and_then(Value::as_str)
+            .filter(|x| x.len() <= 1_398_104 && v.as_object().is_some_and(|o| o.len() == 2))
+        else {
+            return Reply::err(400, "photo size");
+        };
+        if self.uploads >= 128 {
+            return Reply::err(429, "upload limit");
+        }
+        self.uploads += 1;
+        let Ok(bytes) = STANDARD.decode(raw) else {
+            return Reply::err(422, "photo encoding");
+        };
+        if bytes.len() > 1024 * 1024 {
+            return Reply::err(400, "photo size");
+        }
+        let Ok(p) = prepare_photo(&bytes) else {
+            return Reply::err(422, "invalid image");
+        };
+        let pair = json!([p.manifest().main.as_str(), p.manifest().thumbnail.as_str()]);
+        let used: usize = self
+            .pending
+            .values()
+            .flatten()
+            .map(|p| p.main_bytes().len() + p.thumbnail_bytes().len())
+            .sum();
+        let current = self.pending.entry(s.csrf.clone()).or_default();
+        if current.iter().any(|x| {
+            x.manifest().main == p.manifest().main
+                && x.manifest().thumbnail == p.manifest().thumbnail
+        }) {
+            return Reply::json(200, json!({"pair":pair}));
+        }
+        if current.len() >= 8
+            || used + p.main_bytes().len() + p.thumbnail_bytes().len() > 24 * 1024 * 1024
+        {
+            return Reply::err(429, "staging limit");
+        }
+        current.push(p);
+        Reply::json(200, json!({"pair":pair}))
+    }
+    fn image(&self, s: Option<&Session>, path: &str, now: u64) -> Reply {
+        let Some(s) = s else {
+            return Reply::err(401, "login required");
+        };
+        let Some((id, hash)) = path
+            .strip_prefix("/api/media/")
+            .and_then(|p| p.split_once('/'))
+        else {
+            return Reply::err(404, "media");
+        };
+        let (Ok(_), Ok(blob)) = (BlobId::parse(id), BlobId::parse(hash)) else {
+            return Reply::err(404, "media");
+        };
+        let event = match self.db.active_by_id(id) {
+            Ok(Some(e)) if e.pubkey == s.author => e,
+            Ok(_) => return Reply::err(404, "media"),
+            Err(_) => return Reply::err(503, "catalog"),
+        };
+        let Ok(v) = validate_received_json(&event.as_json(), now) else {
+            return Reply::err(503, "catalog");
+        };
+        if !v
+            .photos()
+            .iter()
+            .any(|p| p.main == blob || p.thumbnail == blob)
+        {
+            return Reply::err(404, "media");
+        }
+        if self.media.verify_replica_jpeg(&blob).is_err() {
+            return Reply::err(503, "media unavailable");
+        }
+        match self.media.fetch(&blob) {
+            Ok(bytes) => Reply {
+                status: 200,
+                kind: "image/jpeg",
+                body: bytes,
+                cookies: vec![],
+            },
+            Err(_) => Reply::err(503, "media unavailable"),
+        }
+    }
     fn handle(&mut self, r: &mut Request, host: &str, now: u64) -> Reply {
         if header(r, "Host") != Some(host) {
             return Reply::err(400, "host");
         }
         self.sessions.retain(|_, s| now <= s.expires);
+        self.pending
+            .retain(|csrf, _| self.sessions.values().any(|s| &s.csrf == csrf));
         self.bindings.retain(|_, (_, expiry)| now <= *expiry);
         let sid = cookie(r, "pm_web_session");
         let session = sid.as_ref().and_then(|id| self.sessions.get(id)).cloned();
         if r.method() == &Method::Get {
+            if r.url().starts_with("/api/media/") {
+                return self.image(session.as_ref(), r.url(), now);
+            }
             return match r.url() {
                 "/" => Reply::static_file("text/html; charset=utf-8", HTML),
                 "/identity.js" => Reply::static_file("text/javascript; charset=utf-8", JS),
@@ -224,12 +384,23 @@ impl Lab {
                 out.set("pm_web_session", &id, 1800);
                 out
             }
-            "/api/logout" | "/api/publish" | "/api/edit" | "/api/delete" => {
+            "/api/logout" | "/api/publish" | "/api/edit" | "/api/delete" | "/api/photo"
+            | "/api/photo/reset" => {
                 let Some(s) = session else {
                     return Reply::err(401, "login required");
                 };
                 if v.get("csrf").and_then(Value::as_str) != Some(s.csrf.as_str()) {
                     return Reply::err(403, "csrf");
+                }
+                if r.url() == "/api/photo/reset" {
+                    if v.as_object().is_none_or(|o| o.len() != 1) {
+                        return Reply::err(400, "shape");
+                    }
+                    self.pending.remove(&s.csrf);
+                    return Reply::json(200, json!({"ok":true}));
+                }
+                if r.url() == "/api/photo" {
+                    return self.photo(&s, &v);
                 }
                 if r.url() == "/api/logout" {
                     if v.as_object().is_none_or(|o| o.len() != 1) {
@@ -285,13 +456,15 @@ impl Lab {
                             return Reply::err(422, "listing");
                         };
                         if new.identifier() != old_v.identifier()
-                            || !new.photos().is_empty()
                             || e.tags.iter().any(|t| {
                                 t.as_slice().first().is_some_and(|s| s == "status")
                                     && t.as_slice().get(1).is_some_and(|s| s != "active")
                             })
                         {
                             return Reply::err(422, "revision profile");
+                        }
+                        if let Err(code) = self.persist_gallery(&s, new.photos(), old_v.photos()) {
+                            return Reply::err(code, "photo unavailable or not owned");
                         }
                     } else {
                         let address = format!("30402:{}:{}", s.author.to_hex(), old_v.identifier());
@@ -328,7 +501,6 @@ impl Lab {
                     return Reply::err(422, "listing");
                 };
                 if e.event().pubkey != s.author
-                    || !e.photos().is_empty()
                     || e.event().tags.iter().any(|t| {
                         t.as_slice().first().is_some_and(|s| s == "status")
                             && t.as_slice().get(1).is_some_and(|s| s != "active")
@@ -336,16 +508,26 @@ impl Lab {
                 {
                     return Reply::err(403, "author or photos");
                 }
+                let mut existing = Vec::new();
                 match self.db.active_by_address(s.author, e.identifier()) {
                     Ok(Some(old)) if old.id != e.event().id => {
                         return Reply::err(409, "use edit with current revision")
                     }
-                    Ok(_) => {}
+                    Ok(Some(old)) => {
+                        let Ok(v) = validate_received_json(&old.as_json(), now) else {
+                            return Reply::err(503, "catalog");
+                        };
+                        existing = v.photos().to_vec();
+                    }
+                    Ok(None) => {}
                     Err(_) => return Reply::err(503, "catalog"),
                 }
                 match self.db.public_snapshot() {
                     Ok(events) if events.len() < 128 => {}
                     _ => return Reply::err(429, "lab catalog limit"),
+                }
+                if let Err(code) = self.persist_gallery(&s, e.photos(), &existing) {
+                    return Reply::err(code, "photo unavailable or not owned");
                 }
                 match self.db.ingest(raw, now) {
                     Ok(StoreOutcome::Stale | StoreOutcome::Deleted) => {
@@ -384,6 +566,10 @@ fn main() -> Result<()> {
         sessions: HashMap::new(),
         bindings: HashMap::new(),
         db: PersistentCatalog::open(root.join("web-identity.db"))?,
+        media: MirroredMedia::open(root.join("media-a"), root.join("media-b"))?,
+        root: root.to_path_buf(),
+        pending: HashMap::new(),
+        uploads: 0,
     };
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let host = addr.to_string();
@@ -398,8 +584,8 @@ fn main() -> Result<()> {
             &host,
             epoch.saturating_add(start.elapsed().as_secs()),
         );
-        let mut r = Response::from_string(reply.body).with_status_code(StatusCode(reply.status));
-        for (n,v) in [("Content-Type",reply.kind),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","same-origin"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")]{r.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
+        let mut r = Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
+        for (n,v) in [("Content-Type",reply.kind),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","same-origin"),("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")]{r.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
         for c in reply.cookies {
             r.add_header(Header::from_bytes("Set-Cookie", c).map_err(|_| "cookie")?);
         }

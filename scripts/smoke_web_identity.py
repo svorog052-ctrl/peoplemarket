@@ -1,5 +1,5 @@
 """R3G2 HTTP integration using isolated synthetic external signer processes."""
-import http.client,json,socket,subprocess,sys,tempfile,time
+import http.client,json,socket,subprocess,sys,tempfile,time,base64,struct,zlib,hashlib
 from pathlib import Path
 base=Path(__file__).resolve().parents[1]
 suffix=".exe" if sys.platform=="win32" else ""
@@ -115,6 +115,56 @@ with tempfile.TemporaryDirectory() as tmp:
         new,_,_=login(a,alice["author"])
         assert js(req("/api/me",cookie=new))["listings"]==[]
         assert req("/seller")[0]==404 and req("/replication/v1/catalog")[0]==404
+        # Photo preparation is session-scoped, not a public upload or approval.
+        def chunk(t,x):return struct.pack(">I",len(x))+t+x+struct.pack(">I",zlib.crc32(t+x)&0xffffffff)
+        png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",8,8,8,2,0,0,0))+chunk(b"IDAT",zlib.compress((b"\x00"+bytes([30,130,80])*8)*8))+chunk(b"IEND",b"")
+        csrf=js(req("/api/me",cookie=new))["csrf"]
+        upload={"csrf":csrf,"photo":base64.b64encode(png).decode()}
+        assert req("/api/photo",upload)[0]==401
+        assert req("/api/photo",dict(upload,csrf="invalid"),new)[0]==403
+        assert req("/api/photo",dict(upload,photo="invalid"),new)[0]==422
+        assert req("/api/photo/reset",{"csrf":"invalid"},new)[0]==403
+        assert req("/api/photo/reset",{"csrf":csrf},new)[0]==200
+        r=req("/api/photo",upload,new);assert r[0]==200,r[0]
+        pair=js(r)["pair"];assert len(pair)==2 and all(len(x)==64 for x in pair)
+        def make_png(color):
+            return b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",8,8,8,2,0,0,0))+chunk(b"IDAT",zlib.compress((b"\x00"+bytes(color)*8)*8))+chunk(b"IEND",b"")
+        pairs=[pair]
+        for i in range(7):
+            r=req("/api/photo",dict(upload,photo=base64.b64encode(make_png([10+30*i,40,200])).decode()),new)
+            assert r[0]==200
+            pairs.append(js(r)["pair"])
+        assert len({p[0] for p in pairs})==8
+        assert req("/api/photo",dict(upload,photo=base64.b64encode(make_png([200,200,30])).decode()),new)[0]==429
+        a.stdin.write(json.dumps({"fixture_photos":pairs})+"\n");a.stdin.flush()
+        photo=json.loads(a.stdout.readline())
+        e=json.loads(photo["event"]);edited=json.loads(photo["edit"])
+        path="/api/media/"+e["id"]+"/"+pair[0]
+        assert req(path,cookie=new)[0]==404
+        bob_new,_,_=login(b,bob["author"])
+        bc=js(req("/api/me",cookie=bob_new))["csrf"]
+        b.stdin.write(json.dumps({"fixture_photos":[pair]})+"\n");b.stdin.flush()
+        foreign=json.loads(b.stdout.readline())["event"]
+        assert req("/api/publish",{"csrf":bc,"event":foreign},bob_new)[0]==403
+        assert req("/api/publish",{"csrf":csrf,"event":photo["event"]},new)[0]==200
+        assert req(path)[0]==401 and req(path,cookie=bob_new)[0]==404
+        r=req(path,cookie=new);assert r[0]==200 and hashlib.sha256(r[2]).hexdigest()==pair[0]
+        assert req("/api/photo/reset",{"csrf":csrf},new)[0]==200
+        for p in pairs:
+            for digest in p:
+                r=req("/api/media/"+e["id"]+"/"+digest,cookie=new)
+                assert r[0]==200 and hashlib.sha256(r[2]).hexdigest()==digest
+                assert all(hashlib.sha256((root/d/digest).read_bytes()).hexdigest()==digest for d in ("media-a","media-b"))
+        assert req("/api/edit",{"csrf":csrf,"base":e["id"],"event":photo["edit"]},new)[0]==200
+        assert req(path,cookie=new)[0]==404
+        path="/api/media/"+edited["id"]+"/"+pair[1]
+        assert req(path,cookie=new)[0]==200
+        stop(server);server=start(root)
+        new,_,_=login(a,alice["author"]);csrf=js(req("/api/me",cookie=new))["csrf"]
+        for p in pairs:
+            assert req("/api/media/"+edited["id"]+"/"+p[1],cookie=new)[0]==200
+        assert req("/api/delete",{"csrf":csrf,"base":edited["id"],"event":photo["deletion"]},new)[0]==200
+        assert req(path,cookie=new)[0]==404
         for p in (a,b):p.stdin.close();assert p.wait(timeout=10)==0
     finally:stop(a);stop(b);stop(server)
-print("R3H1 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, revision conflicts, signed deletion, stale replay, logout, restart.")
+print("R3H2 web identity smoke passed: browser-bound proof, origin, replay, account isolation, CSRF, signed publication, revision conflicts, signed deletion, stale replay, logout, restart, staged photos, owner-only media, preserved gallery and signed deletion.")

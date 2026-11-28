@@ -12,12 +12,12 @@ async function api(path,data){
 function tag(event,name,index=1){return event.tags.find(t=>t[0]===name)?.[index]||"";}
 function resetForm(){
  editing=null;el("publish").reset();el("form-heading").textContent="Новое тестовое объявление";
- el("submit-label").textContent="Подписать и опубликовать тест";el("cancel-edit").hidden=true;
+ el("submit-label").textContent="Подписать и опубликовать тест";el("cancel-edit").hidden=true;el("remove-photos-label").hidden=true;el("photo-status").textContent="";
 }
 function beginEdit(event){
  if(busy||!session)return;
  if(tag(event,"price",2)!=="RUB"||!/^\d{1,12}$/.test(tag(event,"price"))){status("Этот формат цены пока не поддерживается редактором.");return;}
- editing=event;el("title").value=tag(event,"title");el("city").value=tag(event,"location");
+ editing=event;el("photos").value="";el("remove-photos").checked=false;el("remove-photos-label").hidden=false;el("photo-status").textContent="Без новых файлов текущая галерея сохраняется.";el("title").value=tag(event,"title");el("city").value=tag(event,"location");
  el("price").value=tag(event,"price");el("description").value=event.content;
  el("form-heading").textContent="Редактирование объявления";el("submit-label").textContent="Подписать изменения";el("cancel-edit").hidden=false;
  el("title").focus();
@@ -43,7 +43,11 @@ function render(s){
    resetForm();await refresh();status("Подписанное удаление принято");
   }));
   const controls=document.createElement("div");controls.className="controls";controls.append(edit,remove);
-  article.append(heading,desc,controls);el("list").append(article);
+  const gallery=document.createElement("div");gallery.className="gallery";
+  for(const p of event.tags.filter(t=>t[0]==="pm-photo"&&/^[a-f0-9]{64}$/.test(t[2]))){
+   const img=document.createElement("img");img.loading="lazy";img.alt="Фото объявления";img.src="/api/media/"+event.id+"/"+p[2];gallery.append(img);
+  }
+  article.append(heading,desc,gallery,controls);el("list").append(article);
  }
 }
 async function refresh(){try{render(await api("/api/me"));}catch{render(null);}}
@@ -65,12 +69,28 @@ el("publish").addEventListener("submit",e=>{e.preventDefault();action(async()=>{
  const title=el("title").value.trim(),city=el("city").value.trim(),price=el("price").value,description=el("description").value;
  if(!title||!city||!/^\d{1,12}$/.test(price))throw new Error("Проверьте поля");
  const previous=editing;
- const tags=previous?previous.tags.filter(t=>!["title","location","price","status"].includes(t[0])):[["d",crypto.randomUUID()]];
+ const files=Array.from(el("photos").files);
+ const clear=el("remove-photos").checked;
+ if(files.length>8||files.some(f=>f.size>1048576)||files.reduce((n,f)=>n+f.size,0)>4*1048576)throw new Error("До 8 файлов, 1 МБ на файл, всего до 4 МБ");
+ if(files.length&&clear)throw new Error("Выберите новые файлы или удаление галереи, но не оба действия");
+ const tags=previous?previous.tags.filter(t=>!["title","location","price","status"].includes(t[0])&&(!(files.length||clear)||t[0]!=="pm-photo")):[["d",crypto.randomUUID()]];
+ if(files.length){
+  await api("/api/photo/reset",{csrf:session.csrf});
+  const seen=new Set();
+  for(let i=0;i<files.length;i++){
+   status("Подготовка фото "+(i+1)+" из "+files.length);
+   const encoded=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result).split(",")[1]);reader.onerror=()=>reject(new Error("Не удалось прочитать фото"));reader.readAsDataURL(files[i]);});
+   const p=(await api("/api/photo",{csrf:session.csrf,photo:encoded})).pair;
+   if(!Array.isArray(p)||p.length!==2||!p.every(x=>typeof x==="string"&&/^[a-f0-9]{64}$/.test(x))||seen.has(p[0]))throw new Error("Повторное или некорректное фото");
+   seen.add(p[0]);tags.push(["pm-photo",...p]);
+  }
+ }
  tags.push(["title",title],["location",city],["price",price,"RUB"],["status","active"]);
  const draft={kind:30402,created_at:Math.max(Math.floor(Date.now()/1000),previous?previous.created_at+1:0),tags,content:description};
  const signed=await n.signEvent(draft);
  if(previous)await api("/api/edit",{csrf:session.csrf,base:previous.id,event:JSON.stringify(signed)});
  else await api("/api/publish",{csrf:session.csrf,event:JSON.stringify(signed)});
+ if(files.length)await api("/api/photo/reset",{csrf:session.csrf}).catch(()=>{});
  resetForm();await refresh();status(previous?"Подписанные изменения приняты":"Тестовое объявление подписано и принято");
 });});
 refresh();

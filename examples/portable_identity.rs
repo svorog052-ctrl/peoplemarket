@@ -294,6 +294,50 @@ fn client(vault: Option<&Path>, create: bool) -> Result<()> {
             io::stdout().flush()?;
             continue;
         }
+        if let Some(pairs) = v
+            .get("fixture_photos")
+            .and_then(Value::as_array)
+            .filter(|_| vault.is_none())
+        {
+            if pairs.len() > 8 {
+                return Err("fixture limit".into());
+            }
+            let mut tags = vec![
+                Tag::parse(["d", "photo-synthetic"])?,
+                Tag::parse(["title", "Synthetic photo listing"])?,
+                Tag::parse(["location", "Test city"])?,
+                Tag::parse(["price", "100", "RUB"])?,
+                Tag::parse(["status", "active"])?,
+            ];
+            for pair in pairs {
+                let p = pair.as_array().filter(|p| p.len() == 2).ok_or("pair")?;
+                let a = p[0].as_str().ok_or("main")?;
+                let b = p[1].as_str().ok_or("thumb")?;
+                peoplemarket_core::BlobId::parse(a)?;
+                peoplemarket_core::BlobId::parse(b)?;
+                tags.push(Tag::parse(["pm-photo", a, b])?);
+            }
+            let at = now();
+            let e = EventBuilder::new(Kind::from(30402u16), "Synthetic image fixture")
+                .tags(tags.clone())
+                .custom_created_at(Timestamp::from_secs(at))
+                .finalize(&keys)?;
+            let edit = EventBuilder::new(Kind::from(30402u16), "Edited synthetic image fixture")
+                .tags(tags)
+                .custom_created_at(Timestamp::from_secs(at + 1))
+                .finalize(&keys)?;
+            let address = format!("30402:{}:photo-synthetic", keys.public_key().to_hex());
+            let deletion = EventBuilder::new(Kind::from(5u16), "")
+                .tags([Tag::parse(["a", address.as_str()])?])
+                .custom_created_at(Timestamp::from_secs(at + 2))
+                .finalize(&keys)?;
+            println!(
+                "{}",
+                json!({"event":e.as_json(),"edit":edit.as_json(),"deletion":deletion.as_json()})
+            );
+            io::stdout().flush()?;
+            continue;
+        }
         let c = parse_challenge(&v)?;
         if c.target.is_some_and(|id| id != listing.id) {
             return Err("unexpected target".into());
