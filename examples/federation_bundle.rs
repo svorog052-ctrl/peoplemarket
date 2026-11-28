@@ -96,13 +96,17 @@ impl Bundle {
         }
         Ok(refs)
     }
-    fn parse(path: &Path, authors: &HashSet<PublicKey>) -> Result<Self> {
+    fn parse(path: &Path, authors: &HashSet<PublicKey>, media: &MirroredMedia) -> Result<Self> {
         let v: Value = serde_json::from_slice(&read(path, MAX_FILE)?)?;
         let o = v
             .as_object()
             .filter(|o| o.len() == 3)
             .ok_or("bundle object")?;
-        if o.get("version").and_then(Value::as_u64) != Some(1) {
+        let version = o
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or("bundle version")?;
+        if !matches!(version, 1 | 2) {
             return Err("bundle version".into());
         }
         let events = o
@@ -117,7 +121,13 @@ impl Bundle {
         let entries = o
             .get("blobs")
             .and_then(Value::as_object)
-            .filter(|b| b.len() == refs.len())
+            .filter(|b| {
+                if version == 1 {
+                    b.len() == refs.len()
+                } else {
+                    b.len() <= refs.len()
+                }
+            })
             .ok_or("blob set")?;
         let mut blobs = HashMap::new();
         let mut total = 0usize;
@@ -138,15 +148,23 @@ impl Bundle {
             MirroredMedia::validate_federated_jpeg(&id, &data)?;
             blobs.insert(id, data);
         }
+        for id in refs {
+            if !blobs.contains_key(&id) {
+                media.verify_replica_jpeg(&id)?;
+            }
+        }
         Ok(Self { events, blobs })
     }
     fn value(&self) -> Value {
+        self.versioned_value(1)
+    }
+    fn versioned_value(&self, version: u64) -> Value {
         let blobs: serde_json::Map<String, Value> = self
             .blobs
             .iter()
             .map(|(id, b)| (id.as_str().to_owned(), json!(STANDARD.encode(b))))
             .collect();
-        json!({"version":1,"events":self.events,"blobs":blobs})
+        json!({"version":version,"events":self.events,"blobs":blobs})
     }
 }
 fn fixture(out: &Path, delete_out: &Path, title: &str) -> Result<()> {
@@ -236,7 +254,112 @@ fn check_quota(root: &Path, blobs: &HashMap<BlobId, Vec<u8>>) -> Result<()> {
     }
     Ok(())
 }
-fn run(mode: &str, root: &Path, path: Option<&Path>) -> Result<()> {
+const MAX_INVENTORY: usize = 2 * 1024 * 1024;
+struct Inventory {
+    events: HashSet<String>,
+    blobs: HashSet<BlobId>,
+}
+fn inventory(
+    db: &FederationCatalog,
+    media: &MirroredMedia,
+    allow: &HashSet<PublicKey>,
+) -> Result<Value> {
+    let all = db.snapshot()?;
+    let raw: Vec<_> = all.iter().map(Event::as_json).collect();
+    let refs = Bundle::refs(&raw, allow)?;
+    let good: HashSet<_> = refs
+        .into_iter()
+        .filter(|id| media.verify_replica_jpeg(id).is_ok())
+        .collect();
+    let mut available = Vec::new();
+    let mut ids = Vec::new();
+    for e in all {
+        let id = e.id.to_hex();
+        let complete = if e.kind.as_u16() == 30402 {
+            validate_received_json(&e.as_json(), now())?
+                .photos()
+                .iter()
+                .all(|p| good.contains(&p.main) && good.contains(&p.thumbnail))
+        } else {
+            true
+        };
+        if complete {
+            available.push(id.clone());
+        }
+        ids.push(id);
+    }
+    let mut blobs: Vec<_> = good.iter().map(|b| b.as_str()).collect();
+    blobs.sort_unstable();
+    ids.sort_unstable();
+    available.sort_unstable();
+    let mut authors: Vec<_> = allow.iter().map(PublicKey::to_hex).collect();
+    authors.sort_unstable();
+    Ok(json!({"version":1,"authors":authors,"events":available,"all_events":ids,"blobs":blobs}))
+}
+fn parse_inventory(path: &Path, allow: &HashSet<PublicKey>) -> Result<Inventory> {
+    let v: Value = serde_json::from_slice(&read(path, MAX_INVENTORY)?)?;
+    let o = v
+        .as_object()
+        .filter(|o| o.len() == 5)
+        .ok_or("inventory object")?;
+    if o.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err("inventory version".into());
+    }
+    let list = |name: &str, limit: usize| -> Result<Vec<String>> {
+        let a = o
+            .get(name)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() <= limit)
+            .ok_or("inventory count")?;
+        let mut out = Vec::new();
+        for v in a {
+            let s = v.as_str().ok_or("inventory id")?;
+            BlobId::parse(s)?;
+            if out.last().is_some_and(|p: &String| p.as_str() >= s) {
+                return Err("inventory order or duplicate".into());
+            }
+            out.push(s.to_owned());
+        }
+        Ok(out)
+    };
+    let mut authors: Vec<_> = allow.iter().map(PublicKey::to_hex).collect();
+    authors.sort_unstable();
+    if list("authors", 32)? != authors {
+        return Err("author policy mismatch".into());
+    }
+    let all: HashSet<_> = list("all_events", 1024)?.into_iter().collect();
+    let events: HashSet<_> = list("events", 1024)?.into_iter().collect();
+    if !events.is_subset(&all) {
+        return Err("inventory inconsistent".into());
+    }
+    let blobs = list("blobs", 16384)?
+        .iter()
+        .map(|s| BlobId::parse(s))
+        .collect::<std::result::Result<HashSet<_>, _>>()?;
+    Ok(Inventory { events, blobs })
+}
+/// Explicitly initialize a new empty lab with an operator-approved author policy.
+/// No auto-discovery, no transfer of account credentials and no overwrite.
+fn init_node(root: &Path, policy: &Path) -> Result<()> {
+    let raw = read(policy, 4096)?;
+    let entries: Vec<String> = serde_json::from_slice(&raw)?;
+    let mut keys = HashSet::new();
+    if entries.is_empty() || entries.len() > 32 {
+        return Err("author policy size".into());
+    }
+    for entry in &entries {
+        BlobId::parse(entry)?;
+        let key = PublicKey::parse(entry)?;
+        if key.to_hex() != *entry || !keys.insert(key) {
+            return Err("duplicate or noncanonical author".into());
+        }
+    }
+    fs::create_dir(root)?;
+    write(&root.join("federation-authors.json"), &json!(entries))?;
+    println!("NODE_INITIALIZED authors={}", keys.len());
+    Ok(())
+}
+fn run(mode: &str, root: &Path, path: Option<&Path>, peer: Option<&Path>) -> Result<()> {
     let authors: Vec<String> =
         serde_json::from_slice(&read(&root.join("federation-authors.json"), 4096)?)?;
     let allow: HashSet<PublicKey> = authors
@@ -261,7 +384,7 @@ fn run(mode: &str, root: &Path, path: Option<&Path>) -> Result<()> {
     )?;
     match mode {
         "--import" => {
-            let bundle = Bundle::parse(path.ok_or("bundle path")?, &allow)?;
+            let bundle = Bundle::parse(path.ok_or("bundle path")?, &allow, &media)?;
             check_quota(root, &bundle.blobs)?;
             // Bytes are verified before staging. Individual event commits remain idempotent.
             for (id, bytes) in &bundle.blobs {
@@ -287,16 +410,34 @@ fn run(mode: &str, root: &Path, path: Option<&Path>) -> Result<()> {
                 bundle.blobs.len()
             );
         }
-        "--export" => {
+        "--inventory" => {
+            write(
+                path.ok_or("inventory path")?,
+                &inventory(&db, &media, &allow)?,
+            )?;
+        }
+        "--export" | "--delta" => {
+            let peer = if mode == "--delta" {
+                Some(parse_inventory(peer.ok_or("peer inventory")?, &allow)?)
+            } else {
+                None
+            };
             let events = db
                 .snapshot()?
                 .iter()
+                .filter(|e| {
+                    peer.as_ref()
+                        .is_none_or(|p| !p.events.contains(&e.id.to_hex()))
+                })
                 .map(Event::as_json)
                 .collect::<Vec<_>>();
             let refs = Bundle::refs(&events, &allow)?;
             let mut blobs = HashMap::new();
             let mut total = 0usize;
             for id in refs {
+                if peer.as_ref().is_some_and(|p| p.blobs.contains(&id)) {
+                    continue;
+                }
                 media.verify_replica_jpeg(&id)?;
                 let bytes = media.fetch(&id)?;
                 total += bytes.len();
@@ -307,7 +448,7 @@ fn run(mode: &str, root: &Path, path: Option<&Path>) -> Result<()> {
             }
             write(
                 path.ok_or("bundle path")?,
-                &Bundle { events, blobs }.value(),
+                &Bundle { events, blobs }.versioned_value(if peer.is_some() { 2 } else { 1 }),
             )?;
         }
         "--status" => {
@@ -331,8 +472,10 @@ fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     match a.as_slice(){
         [mode,out,del,title] if mode=="--fixture"=>fixture(Path::new(out),Path::new(del),title),
-        [mode,root,path] if mode=="--import"||mode=="--export"=>run(mode,Path::new(root),Some(Path::new(path))),
-        [mode,root] if mode=="--status"=>run(mode,Path::new(root),None),
-        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --status ROOT".into()),
+        [mode,root,policy] if mode=="--init"=>init_node(Path::new(root),Path::new(policy)),
+        [mode,root,path] if matches!(mode.as_str(),"--import"|"--export"|"--inventory")=>run(mode,Path::new(root),Some(Path::new(path)),None),
+        [mode,root,peer,path] if mode=="--delta"=>run(mode,Path::new(root),Some(Path::new(path)),Some(Path::new(peer))),
+        [mode,root] if mode=="--status"=>run(mode,Path::new(root),None,None),
+        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --init NEW_ROOT APPROVED_POLICY | --inventory ROOT FILE | --delta ROOT PEER_INVENTORY FILE | --status ROOT".into()),
     }
 }
