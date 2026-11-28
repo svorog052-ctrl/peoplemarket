@@ -103,3 +103,6 @@ pub use store::{PersistentCatalog, StoreError, StoreOutcome};
 
 mod relay;
 pub use relay::serve_local_connection;
+
+mod sync;
+pub use sync::{pull_peer, PullReport};

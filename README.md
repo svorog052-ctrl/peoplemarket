@@ -4,7 +4,7 @@ An open, decentralized marketplace protocol. Free listings, fair discovery, user
 
 Открытый протокол объявлений. Публикация, поиск и обычное общение бесплатны. Платное продвижение в органической выдаче запрещено. Официальные Telegram/MAX-боты и коммерческие приложения могут финансировать инфраструктуру прозрачной рекламой и дополнительными услугами.
 
-**Status: R1B laboratory core: signed ingress, persistent SQLite FTS5 catalog, author-scoped deletion, and bounded loopback WebSocket snapshot experiment. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [R1B evidence](docs/R1B_EVIDENCE.md), [R1 architecture](docs/ARCHITECTURE_R1.md), [R0 architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
+**Status: R1B laboratory core: signed ingress, persistent SQLite FTS5 catalog, author-scoped deletion, and bounded loopback WebSocket snapshot and resumable page sync experiment. Not a deployed marketplace.** No real payments, public relays, user data or production keys. See [sync evidence](docs/R1B_SYNC_EVIDENCE.md), [R1B evidence](docs/R1B_EVIDENCE.md), [R1 architecture](docs/ARCHITECTURE_R1.md), [R0 architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), [security](SECURITY.md).
 
 ## Run locally
 

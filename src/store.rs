@@ -70,7 +70,7 @@ CREATE TRIGGER heads_update AFTER UPDATE ON heads BEGIN
   DELETE FROM search_index WHERE rowid=OLD.rowid;
   INSERT INTO search_index(rowid,title,city,description) SELECT NEW.rowid,NEW.title,NEW.city,NEW.description WHERE NEW.active=1;
 END;
-PRAGMA user_version=1;
+CREATE TABLE sync_cursors (peer TEXT PRIMARY KEY, cursor TEXT NOT NULL); PRAGMA user_version=2;
 ";
 fn i64_time(t: u64) -> Result<i64, StoreError> {
     i64::try_from(t).map_err(|_| StoreError::Limit)
@@ -98,7 +98,8 @@ impl PersistentCatalog {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         match version {
             0 => tx.execute_batch(SCHEMA)?,
-            1 => {}
+            1 => tx.execute_batch("CREATE TABLE sync_cursors (peer TEXT PRIMARY KEY, cursor TEXT NOT NULL); PRAGMA user_version=2;")?,
+            2 => {}
             _ => return Err(StoreError::Schema),
         }
         tx.commit()?;
@@ -279,6 +280,40 @@ impl PersistentCatalog {
         }
         tx.commit()?;
         Ok(StoreOutcome::DeletionRecorded)
+    }
+    pub(crate) fn sync_cursor(&self, peer: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cursor FROM sync_cursors WHERE peer=?1",
+                [peer],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    pub(crate) fn set_sync_cursor(
+        &mut self,
+        peer: &str,
+        cursor: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if let Some(cursor) = cursor {
+            if !hex_id(cursor) || peer.len() > 128 {
+                return Err(StoreError::Limit);
+            }
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("INSERT INTO sync_cursors(peer,cursor) VALUES(?1,?2) ON CONFLICT(peer) DO UPDATE SET cursor=excluded.cursor",params![peer,cursor])?;
+            let n: i64 = tx.query_row("SELECT count(*) FROM sync_cursors", [], |r| r.get(0))?;
+            if n > 64 {
+                return Err(StoreError::Limit);
+            }
+            tx.commit()?;
+        } else {
+            self.conn
+                .execute("DELETE FROM sync_cursors WHERE peer=?1", [peer])?;
+        }
+        Ok(())
     }
     /// Page through signed visible/sold heads and deletion requests, ordered by event ID.
     /// This is a live export, not a transactionally consistent multi-page snapshot.

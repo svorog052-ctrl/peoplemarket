@@ -69,7 +69,8 @@ pub fn serve_local_connection(
                     .and_then(Value::as_str)
                     .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                     .unwrap_or("");
-                match store.ingest(&raw.to_string(), now) {
+                let raw_parts: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(&text)?;
+                match store.ingest(raw_parts[1].get(), now) {
                     Ok(
                         StoreOutcome::Added
                         | StoreOutcome::Replaced
@@ -82,6 +83,31 @@ pub fn serve_local_connection(
                         send(json!(["OK", id, false, "blocked: stale or deleted event"]))?
                     }
                     Err(_) => send(json!(["OK", id, false, "invalid: event or local policy"]))?,
+                }
+            }
+            Some("PM_PAGE") if parts.len() == 3 => {
+                let after = parts[1].as_str();
+                let limit = parts[2].as_u64().and_then(|v| usize::try_from(v).ok());
+                if (!parts[1].is_null() && after.is_none())
+                    || limit.is_none_or(|v| v == 0 || v > 100)
+                {
+                    send(json!(["PM_ERROR", "invalid page request"]))?;
+                    continue;
+                }
+                match store.export_page(after, limit.unwrap()) {
+                    Ok(events) => {
+                        let n = events.len();
+                        let mut last = after.map(str::to_owned);
+                        for event in events {
+                            last = Some(event.id.to_hex());
+                            send(json!([
+                                "PM_EVENT",
+                                serde_json::from_str::<Value>(&event.as_json())?
+                            ]))?;
+                        }
+                        send(json!(["PM_DONE", n, last]))?;
+                    }
+                    Err(_) => send(json!(["PM_ERROR", "export rejected"]))?,
                 }
             }
             Some("REQ") if parts.len() == 3 => {
