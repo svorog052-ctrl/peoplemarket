@@ -350,6 +350,7 @@ impl Lab {
             return Reply::web(
                 CatalogWeb::new(&self.db, &self.media, &self.approved)
                     .with_seller_nav()
+                    .with_replication(self.meta.is_some())
                     .with_favorites(self.meta.is_some())
                     .with_hidden(hidden)
                     .get(path),

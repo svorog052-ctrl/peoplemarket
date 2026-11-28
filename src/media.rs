@@ -242,6 +242,27 @@ impl MirroredMedia {
             .or_else(|_| self.secondary.read(id))
             .map_err(|_| MediaError::Unavailable)
     }
+    /// Verify both replica copies and bounded JPEG decoding, not merely the file name.
+    pub fn verify_replica_jpeg(&self, id: &BlobId) -> Result<(), MediaError> {
+        let a = self.primary.read(id)?;
+        let b = self.secondary.read(id)?;
+        if a != b || a.is_empty() || image::guess_format(&a).ok() != Some(ImageFormat::Jpeg) {
+            return Err(MediaError::Corrupt);
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(&a), ImageFormat::Jpeg);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(1600);
+        limits.max_image_height = Some(1600);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let decoder = reader.into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        if w == 0 || h == 0 || w > 1600 || h > 1600 {
+            return Err(MediaError::Limit);
+        }
+        let _ = DynamicImage::from_decoder(decoder)?;
+        Ok(())
+    }
     /// Repair absent copies only; never overwrite a corrupt or unexpected local file.
     pub fn repair_missing(&self, id: &BlobId) -> Result<(), MediaError> {
         let bytes = self.fetch(id)?;

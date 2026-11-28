@@ -54,6 +54,7 @@ pub struct CatalogWeb<'a> {
     media: &'a MirroredMedia,
     approved: &'a ApprovedPhotos,
     seller_nav: bool,
+    replication: bool,
     favorites: bool,
     hidden: HashSet<(String, String)>,
 }
@@ -207,9 +208,41 @@ impl<'a> CatalogWeb<'a> {
             media,
             approved,
             seller_nav: false,
+            replication: false,
             favorites: false,
             hidden: HashSet::new(),
         }
+    }
+    pub fn with_replication(mut self, enabled: bool) -> Self {
+        self.replication = enabled;
+        self
+    }
+    /// Operator-trusted, bounded snapshot of the visible catalog. No account or chat metadata.
+    fn snapshot(&self) -> WebResponse {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let events = match self.db.public_snapshot() {
+            Ok(v) => v,
+            Err(_) => return WebResponse::error(503, "Snapshot unavailable"),
+        };
+        let mut listings = Vec::new();
+        for e in events.into_iter().filter(|e| self.visible(e)) {
+            let photos: Vec<_> = self
+                .refs(&e)
+                .into_iter()
+                .map(|p| [p.main.as_str().to_owned(), p.thumbnail.as_str().to_owned()])
+                .collect();
+            listings.push(serde_json::json!({"event":e.as_json(),"photos":photos}));
+        }
+        let bytes = match serde_json::to_vec(
+            &serde_json::json!({"version":1,"created_at":now,"listings":listings}),
+        ) {
+            Ok(b) if b.len() <= 16 * 1024 * 1024 => b,
+            _ => return WebResponse::error(503, "Snapshot exceeds limit"),
+        };
+        WebResponse::new(200, "application/json", bytes)
     }
     pub fn with_seller_nav(mut self) -> Self {
         self.seller_nav = true;
@@ -249,6 +282,7 @@ impl<'a> CatalogWeb<'a> {
             "/style.css" if query.is_empty() => {
                 WebResponse::new(200, "text/css; charset=utf-8", CSS.as_bytes().to_vec())
             }
+            "/replication/v1/catalog" if query.is_empty() && self.replication => self.snapshot(),
             "/" => {
                 let Some(f) = parse_filter(query) else {
                     return WebResponse::error(400, "Некорректный фильтр");

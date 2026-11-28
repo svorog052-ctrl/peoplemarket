@@ -18,3 +18,6 @@ jobs:
       - run: python scripts/smoke_seller.py
 
       - run: python scripts/smoke_persistent.py
+
+      - run: cargo +stable build --locked --example replica_catalog
+      - run: python scripts/smoke_replica.py

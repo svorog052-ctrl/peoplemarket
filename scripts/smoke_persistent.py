@@ -155,6 +155,7 @@ with tempfile.TemporaryDirectory() as root:
         assert request("/seller/report/"+new_id,{"csrf":csrf_for(other),"reason":"fraud"},other)[0]==303
         assert request("/seller/report/"+new_id,{"csrf":csrf_for(other),"reason":"fraud"},other)[0]==409
         assert request("/listing/"+new_id)[0]==200
+        assert new_id.encode() in request("/replication/v1/catalog")[2]
         assert b'Pending' not in request("/seller/reports",cookie=stranger)[2]
         with closing(sqlite3.connect(dbroot/"meta.db")) as db:
             report_id=db.execute("SELECT id FROM reports").fetchone()[0]
@@ -164,6 +165,7 @@ with tempfile.TemporaryDirectory() as root:
         assert request(photo_url.replace(id,new_id))[0]==404
         assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":new_id},recovered)[0]==409
         assert b'Persistent bicycle' not in request("/?q=bicycle")[2]
+        assert new_id.encode() not in request("/replication/v1/catalog")[2]
         assert b'Persistent bicycle' not in request("/seller/favorites",cookie=recovered)[2]
         assert request("/seller/contact/"+new_id,cookie=other)[0]==404
         assert request("/seller/appeal/"+new_id,{"csrf":csrf_for(other)},other)[0]==404
@@ -173,6 +175,7 @@ with tempfile.TemporaryDirectory() as root:
             assert db.execute("SELECT count(*) FROM local_hides").fetchone()[0]==1
         subprocess.run([str(exe),"--moderate","restore",str(appeal_id)],cwd=root,check=True,capture_output=True)
         assert request("/listing/"+new_id)[0]==200
+        assert new_id.encode() in request("/replication/v1/catalog")[2]
         assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":id},recovered)[0]==409
         assert request("/seller/confirm/"+chat_id,{"csrf":csrf,"revision":new_id},recovered)[0]==303
         assert b'data-trade="pending"' in request("/seller/chat/"+chat_id,cookie=recovered)[2]

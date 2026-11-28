@@ -351,6 +351,24 @@ impl PersistentCatalog {
         }
         Ok(result)
     }
+    /// Complete bounded active view for a trusted private replica; no private rows or tombstones.
+    pub fn public_snapshot(&self) -> Result<Vec<Event>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT json FROM heads WHERE active=1 ORDER BY event_id ASC LIMIT 1025")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= 1024 {
+                return Err(StoreError::Limit);
+            }
+            let raw = row?;
+            let e = Event::from_json(raw).map_err(|_| StoreError::Schema)?;
+            e.verify().map_err(|_| StoreError::Schema)?;
+            out.push(e);
+        }
+        Ok(out)
+    }
     /// Recent active listings only; bounded, with signed-event verification.
     pub fn active_list(&self, limit: usize) -> Result<Vec<Event>, StoreError> {
         if limit == 0 || limit > 100 {
