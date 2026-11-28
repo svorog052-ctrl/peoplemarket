@@ -439,6 +439,53 @@ fn send(req: Request, r: Reply) -> Result<()> {
     req.respond(response)?;
     Ok(())
 }
+fn seed(lab: &mut Lab) -> Result<()> {
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    let mut seller = SellerDesk::new();
+    for (i, (title, price, city, color)) in [
+        ("Горный велосипед", 12500, "Москва", [31u8, 111, 113]),
+        ("Ноутбук для работы", 28000, "Казань", [65, 85, 124]),
+        ("Кресло для дома", 4500, "Тверь", [167, 117, 77]),
+        ("Набор инструментов", 3200, "Москва", [50, 113, 83]),
+        ("Фотоаппарат", 16000, "Санкт-Петербург", [102, 91, 134]),
+        ("Книжная полка", 1900, "Казань", [126, 96, 75]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let im = RgbImage::from_fn(640, 480, |x, y| {
+            let dx = i64::from(x) - 320;
+            let dy = i64::from(y) - 240;
+            let inside = match i % 3 {
+                0 => dx * dx + dy * dy < 140 * 140,
+                1 => dx.abs() < 170 && dy.abs() < 120,
+                _ => dx.abs() + dy.abs() < 215,
+            };
+            Rgb(if inside { color } else { [232, 240, 237] })
+        });
+        let mut buf = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(im).write_to(&mut buf, ImageFormat::Png)?;
+        let p = prepare_photo(&buf.into_inner())?;
+        let m = lab.media.store_photo(&p)?;
+        lab.approved.approve(&p);
+        seller.create(
+            &mut lab.db,
+            ListingDraft {
+                id: String::new(),
+                title: title.into(),
+                description:
+                    "Демонстрационное объявление. Условное изображение; реального товара нет."
+                        .into(),
+                city: city.into(),
+                price,
+                currency: "RUB".into(),
+            },
+            Some(&m),
+            now(),
+        )?;
+    }
+    Ok(())
+}
 fn main() -> Result<()> {
     let port = std::env::args()
         .nth(1)
@@ -449,10 +496,25 @@ fn main() -> Result<()> {
         return Err("port must be nonzero".into());
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let host = addr.to_string();
-    let origin = format!("http://{host}");
+    let local_host = addr.to_string();
+    let private_host = std::env::args().nth(2);
+    let host = private_host.as_deref().unwrap_or(&local_host).to_owned();
+    if private_host.is_some()
+        && (host.len() > 128
+            || !host.ends_with(":8443")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)))
+    {
+        return Err("invalid private HTTPS host".into());
+    }
+    let origin = if private_host.is_some() {
+        format!("https://{host}")
+    } else {
+        format!("http://{host}")
+    };
     let server = Server::http(addr)?;
-    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    let target = std::env::current_dir()?.join("target");
     std::fs::create_dir_all(&target)?;
     let temp = tempfile::tempdir_in(target)?;
     let mut lab = Lab {
@@ -464,16 +526,21 @@ fn main() -> Result<()> {
         uploads: 0,
         mutations: 0,
     };
+    if private_host.is_some() {
+        seed(&mut lab)?;
+    }
     println!("PeopleMarket seller lab ready: {origin}/seller (test only, ephemeral accounts)");
     let mut last = Instant::now();
     loop {
-        if last.elapsed() >= Duration::from_secs(1800) {
+        if private_host.is_none() && last.elapsed() >= Duration::from_secs(1800) {
             break;
         }
         let Some(mut req) = server.recv_timeout(Duration::from_secs(5))? else {
             continue;
         };
-        let r = if header(&req, "Host") != Some(host.as_str()) {
+        let mut r = if header(&req, "Host") != Some(host.as_str())
+            && !(req.method() == &Method::Get && header(&req, "Host") == Some(local_host.as_str()))
+        {
             Reply::text(400, "Invalid Host")
         } else if req.method() == &Method::Get {
             last = Instant::now();
@@ -484,6 +551,11 @@ fn main() -> Result<()> {
         } else {
             Reply::text(405, "GET or POST only")
         };
+        if private_host.is_some() {
+            if let Some(c) = r.cookie.as_mut() {
+                c.push_str("; Secure");
+            }
+        }
         if let Err(e) = send(req, r) {
             eprintln!("HTTP response failed: {e}");
         }
