@@ -2,6 +2,7 @@
 No account data, keys, chats, favorites, report evidence or local DB copies.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -52,7 +53,75 @@ def get(opener,source,path,limit,content_type):
             if len(out)>limit: raise ValueError("response exceeds limit")
         return bytes(out)
 
-def sync(source,root,exe,local_test=False):
+@contextlib.contextmanager
+def sync_lock(root):
+    root.mkdir(parents=True,exist_ok=True)
+    with (root/"sync.lock").open("a+b") as f:
+        f.seek(0,os.SEEK_END)
+        if f.tell()==0: f.write(b"0");f.flush()
+        f.seek(0)
+        if os.name=="nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try: yield
+        finally:
+            f.seek(0)
+            if os.name=="nt": msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+            else: fcntl.flock(f,fcntl.LOCK_UN)
+
+def atomic_json(path,value):
+    temp=path.with_name(path.name+"."+uuid.uuid4().hex+".tmp")
+    try:
+        with temp.open("w",encoding="utf-8") as f:
+            json.dump(value,f,separators=(",",":"));f.flush();os.fsync(f.fileno())
+        os.replace(temp,path)
+    finally:
+        if temp.exists(): temp.unlink()
+
+def prune_acknowledged(root,port):
+    """Prune only obsolete generated directories when the reader acknowledges current."""
+    if port is None: return
+    pointer=root/"current"
+    if not pointer.is_file(): return
+    current=pointer.read_text(encoding="ascii").strip()
+    if not GEN.fullmatch(current): raise ValueError("invalid generation pointer")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    try:
+        ack=parse(get(opener,f"http://127.0.0.1:{port}","/healthz",4096,"application/json"))
+    except (OSError,ValueError): return
+    if ack.get("generation")!=current: return
+    gens=root/"generations"
+    if not gens.is_dir() or gens.is_symlink(): raise ValueError("invalid generation directory")
+    candidates=[]
+    for p in gens.iterdir():
+        if p.name==current: continue
+        if not GEN.fullmatch(p.name) or p.is_symlink() or not p.is_dir() or p.resolve().parent!=gens.resolve():
+            raise ValueError("unexpected generation path")
+        candidates.append(p)
+    # Keep one previous generation; current is never removed.
+    for p in sorted(candidates,key=lambda x:x.stat().st_mtime,reverse=True)[1:]:
+        shutil.rmtree(p)
+
+def sync(source,root,exe,local_test=False,replica_port=None):
+    if replica_port is not None and not 1<=replica_port<=65535: raise ValueError("invalid replica port")
+    with sync_lock(root):
+        previous={}
+        state=root/"sync-status.json"
+        if state.is_file():
+            try: previous=parse(state.read_bytes())
+            except (OSError,ValueError): pass
+        status={"last_attempt":int(time.time()),"last_success":previous.get("last_success",0),"generation":previous.get("generation",""),"ok":False}
+        try:
+            prune_acknowledged(root,replica_port)
+            _sync(source,root,exe,local_test)
+            status.update(last_success=int(time.time()),generation=(root/"current").read_text(encoding="ascii").strip(),ok=True)
+        finally:
+            atomic_json(state,status)
+
+def _sync(source,root,exe,local_test=False):
     u=urllib.parse.urlsplit(source)
     if (u.scheme!="https" and not(local_test and u.scheme=="http" and u.hostname=="127.0.0.1")) or not u.hostname or u.username or u.password or u.path not in ("","/") or u.query or u.fragment:
         raise ValueError("expected trusted HTTPS origin; HTTP loopback only in tests")
@@ -73,9 +142,11 @@ def sync(source,root,exe,local_test=False):
         prior=parse((old/"snapshot.json").read_bytes())
         if view["created_at"]<prior["created_at"]: raise ValueError("source snapshot moved backward")
         if view["listings"]==prior["listings"]:
-            subprocess.run([str(exe),"--check",str(old)],check=True,timeout=180)
-            print("REPLICA_UNCHANGED")
-            return
+            check=subprocess.run([str(exe),"--check",str(old)],timeout=180)
+            if check.returncode==0:
+                print("REPLICA_UNCHANGED")
+                return
+            # Rebuild a damaged generation from verified source bytes.
     if len(list(gens.iterdir()))>=4: raise ValueError("generation retention limit; inspect before cleanup")
     with tempfile.TemporaryDirectory(prefix=".staging-",dir=root) as temp:
         stage=pathlib.Path(temp)
@@ -123,5 +194,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("source");p.add_argument("root",type=pathlib.Path);p.add_argument("exe",type=pathlib.Path)
     p.add_argument("--local-test",action="store_true")
+    p.add_argument("--replica-port",type=int)
     a=p.parse_args()
-    sync(a.source,a.root.resolve(),a.exe.resolve(),a.local_test)
+    sync(a.source,a.root.resolve(),a.exe.resolve(),a.local_test,a.replica_port)

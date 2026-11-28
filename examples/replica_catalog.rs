@@ -133,11 +133,29 @@ impl Replica {
             blobs: blobs.len(),
         })
     }
-    fn get(&self, path: &str) -> WebResponse {
+    fn get(&self, path: &str, root: &Path, generation: &str) -> WebResponse {
+        let status = fs::read(root.join("sync-status.json"))
+            .ok()
+            .filter(|v| v.len() <= 4096)
+            .and_then(|v| serde_json::from_slice::<Value>(&v).ok());
+        let matched = status
+            .as_ref()
+            .filter(|s| s.get("generation").and_then(Value::as_str) == Some(generation));
+        let success = matched
+            .and_then(|s| s.get("last_success"))
+            .and_then(Value::as_u64)
+            .filter(|v| *v <= now())
+            .unwrap_or(self.created.min(now()));
+        let age = now().saturating_sub(success);
+        let fresh =
+            matched.and_then(|s| s.get("ok")).and_then(Value::as_bool) == Some(true) && age <= 900;
+        if path == "/healthz" {
+            return WebResponse{status:200,content_type:"application/json",body:serde_json::json!({"generation":generation,"listings":self.count,"blobs":self.blobs,"last_success":success,"age_seconds":age,"fresh":fresh}).to_string().into_bytes()};
+        }
         let mut r = CatalogWeb::new(&self.db, &self.media, &self.approved).get(path);
         if r.content_type.starts_with("text/html") {
             let h = String::from_utf8_lossy(&r.body);
-            let banner=format!("<div class=\"notice\">Резервная копия каталога. Только чтение. Данные могут устареть; возраст снимка: {} мин. Не совершайте сделки по резервной копии.</div>",now().saturating_sub(self.created)/60);
+            let banner=format!("<div class=\"notice\">Резервная копия каталога. Только чтение. {} Последняя успешная проверка: {} мин. назад. Не совершайте сделки по резервной копии.</div>",if fresh{"Синхронизация подтверждена."}else{"Свежесть данных не подтверждена."},age/60);
             r.body = h.replace("<main>", &format!("<main>{banner}")).into_bytes();
         }
         r
@@ -193,7 +211,7 @@ fn serve(root: &Path, port: u16) -> Result<()> {
                     }
                 }
             }
-            replica.get(req.url())
+            replica.get(req.url(), root, &current)
         };
         let mut r =
             Response::from_data(response.body).with_status_code(StatusCode(response.status));
