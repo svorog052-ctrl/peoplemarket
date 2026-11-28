@@ -20,6 +20,10 @@ const MAX_PHOTO: usize = 1024 * 1024;
 const MAX_ACCOUNTS: usize = 8;
 const SCRIPT: &str = include_str!("seller.js");
 
+#[path = "support/lab_meta.rs"]
+mod lab_meta;
+use lab_meta::LabMeta;
+
 struct Session {
     desk: SellerDesk,
     csrf: String,
@@ -30,6 +34,8 @@ struct Lab {
     approved: ApprovedPhotos,
     sessions: HashMap<String, Session>,
     accounts: usize,
+    meta: Option<LabMeta>,
+    login_attempts: usize,
     uploads: usize,
     mutations: usize,
 }
@@ -98,7 +104,7 @@ fn tag<'a>(e: &'a Event, name: &str, index: usize) -> &'a str {
 }
 fn page(content: &str) -> String {
     format!(
-        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Кабинет продавца · PeopleMarket</title><link rel="stylesheet" href="/style.css"><script defer src="/seller.js"></script></head><body><header><div class="top"><a class="brand" href="/">People<span>Market</span></a><a href="/">Каталог</a></div></header><main><div class="notice">Лабораторный режим. Только вымышленные товары и тестовые фото. Не вводите личные данные. Аккаунты и ключи временные.</div>{content}</main><footer>Без платного продвижения · Реальные сделки недоступны</footer></body></html>"#
+        r#"<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Кабинет продавца · PeopleMarket</title><link rel="stylesheet" href="/style.css"><script defer src="/seller.js"></script></head><body><header><div class="top"><a class="brand" href="/">People<span>Market</span></a><a href="/">Каталог</a></div></header><main><div class="notice">Лабораторный режим. Только вымышленные товары и тестовые фото. Не вводите личные данные. Сессии временные; сохраните выданный ключ для восстановления, если включено постоянное хранение.</div>{content}</main><footer>Без платного продвижения · Реальные сделки недоступны</footer></body></html>"#
     )
 }
 fn form(e: Option<&Event>, csrf: &str) -> String {
@@ -167,7 +173,7 @@ fn session_id(req: &Request) -> Option<String> {
     let cookie = header(req, "Cookie")?;
     let mut ids = cookie
         .split(';')
-        .filter_map(|s| s.trim().strip_prefix("pm_seller_lab="));
+        .filter_map(|s| s.trim().strip_prefix("pm_seller_v2="));
     let id = ids.next()?;
     if ids.next().is_some() || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -225,7 +231,15 @@ fn fields(req: &mut Request) -> Option<HashMap<String, String>> {
         let v = decode(v)?;
         if !matches!(
             k.as_str(),
-            "csrf" | "title" | "city" | "price" | "currency" | "description" | "photo" | "picture"
+            "csrf"
+                | "title"
+                | "city"
+                | "price"
+                | "currency"
+                | "description"
+                | "photo"
+                | "picture"
+                | "recovery"
         ) || map.insert(k, v).is_some()
         {
             return None;
@@ -263,6 +277,33 @@ fn seller_error(e: SellerError) -> Reply {
     }
 }
 impl Lab {
+    fn open_session(&mut self, desk: SellerDesk, recovery: Option<String>) -> Reply {
+        let author = desk.author();
+        self.sessions.retain(|_, s| s.desk.author() != author);
+        if self.sessions.len() >= MAX_ACCOUNTS {
+            return Reply::text(429, "Лимит активных тестовых сессий.");
+        }
+        let token = random();
+        self.sessions.insert(
+            token.clone(),
+            Session {
+                desk,
+                csrf: random(),
+            },
+        );
+        let cookie = format!("pm_seller_v2={token}; Path=/seller; HttpOnly; SameSite=Strict");
+        if let Some(key) = recovery {
+            let mut r = Reply::html(page(&format!(
+                r#"<section class="seller-panel"><h1>Сохраните ключ восстановления</h1><p>Это единственный способ войти в свой кабинет после выхода или перезапуска. Ключ даёт полный доступ к объявлениям; никому его не сообщайте. Не используйте ключ от других сервисов.</p><p><code class="recovery-key">{}</code></p><p>Скопируйте ключ в безопасное хранилище. Сервер не сохраняет его на диске.</p><a class="seller-nav" href="/seller">Перейти в кабинет</a></section>"#,
+                esc(&key)
+            )));
+            r.cookie = Some(cookie);
+            r
+        } else {
+            Reply::redirect(Some(cookie))
+        }
+    }
+
     fn get(&self, req: &Request) -> Reply {
         let path = req.url();
         if path == "/seller.js" {
@@ -283,6 +324,11 @@ impl Lab {
         let Some(s) = session else {
             if path != "/seller" {
                 return Reply::text(403, "Откройте тестовый кабинет.");
+            }
+            if self.meta.is_some() {
+                return Reply::html(page(
+                    r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте тестовый аккаунт и сохраните выданный ключ восстановления.</p><form action="/seller/new" method="post"><button class="primary">Создать аккаунт</button></form></section><section class="seller-panel"><h2>Восстановить кабинет</h2><form action="/seller/login" method="post"><label>Секретный ключ<input name="recovery" type="password" minlength="64" maxlength="64" required autocomplete="off"></label><button class="primary">Войти</button></form></section>"#,
+                ));
             }
             return Reply::html(page(
                 r#"<section class="seller-panel"><h1>Кабинет продавца</h1><p>Создайте временный тестовый аккаунт. Он действует только в этом браузере до завершения процесса.</p><form action="/seller/new" method="post"><button class="primary">Создать тестовый аккаунт</button></form></section>"#,
@@ -329,12 +375,57 @@ impl Lab {
         let Some(f) = fields(req) else {
             return Reply::text(400, "Некорректная форма или размер запроса.");
         };
+        if path == "/seller/login" {
+            if self.meta.is_none() || f.len() != 1 || self.login_attempts >= 128 {
+                return Reply::text(429, "Вход временно недоступен.");
+            }
+            self.login_attempts += 1;
+            let Some(secret) = f
+                .get("recovery")
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                return Reply::text(400, "Проверьте ключ восстановления.");
+            };
+            let Ok(keys) = Keys::parse(secret) else {
+                return Reply::text(403, "Неверный ключ восстановления.");
+            };
+            match self
+                .meta
+                .as_ref()
+                .unwrap()
+                .registered(&keys.public_key().to_hex())
+            {
+                Ok(true) => {}
+                Ok(false) => return Reply::text(403, "Неверный ключ восстановления."),
+                Err(_) => return Reply::text(500, "Хранилище аккаунтов недоступно."),
+            }
+            return self.open_session(SellerDesk::from_keys(keys), None);
+        }
         if path == "/seller/new" {
             if !f.is_empty() {
                 return Reply::text(400, "Некорректная форма.");
             }
             if session_id(req).is_some_and(|id| self.sessions.contains_key(&id)) {
                 return Reply::redirect(None);
+            }
+            if self.meta.is_some() {
+                if self.sessions.len() >= MAX_ACCOUNTS {
+                    return Reply::text(429, "Лимит активных сессий.");
+                }
+                let keys = Keys::generate();
+                let recovery = keys.secret_key().to_secret_hex();
+                match self
+                    .meta
+                    .as_mut()
+                    .unwrap()
+                    .register(&keys.public_key().to_hex())
+                {
+                    Ok(true) => {
+                        return self.open_session(SellerDesk::from_keys(keys), Some(recovery))
+                    }
+                    Ok(false) => return Reply::text(429, "Лимит тестовых аккаунтов."),
+                    Err(_) => return Reply::text(500, "Хранилище аккаунтов недоступно."),
+                }
             }
             if self.accounts >= MAX_ACCOUNTS {
                 return Reply::text(429, "Лимит тестовых аккаунтов.");
@@ -349,7 +440,7 @@ impl Lab {
             );
             self.accounts += 1;
             return Reply::redirect(Some(format!(
-                "pm_seller_lab={token}; Path=/seller; HttpOnly; SameSite=Strict"
+                "pm_seller_v2={token}; Path=/seller; HttpOnly; SameSite=Strict"
             )));
         }
         let Some(token) = session_id(req) else {
@@ -367,7 +458,7 @@ impl Lab {
             }
             self.sessions.remove(&token);
             return Reply::redirect(Some(
-                "pm_seller_lab=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
+                "pm_seller_v2=; Path=/seller; Max-Age=0; HttpOnly; SameSite=Strict".into(),
             ));
         }
         if self.mutations >= 160 {
@@ -434,6 +525,11 @@ impl Lab {
             },
             None => None,
         };
+        if let (Some(meta), Some(manifest)) = (&mut self.meta, &manifest) {
+            if meta.record_photo(manifest).is_err() {
+                return Reply::text(500, "Не удалось сохранить разрешение фото.");
+            }
+        }
         let r = if let Some(id) = edit {
             s.desk.edit(&mut self.db, id, d, manifest.as_ref(), now())
         } else {
@@ -491,6 +587,9 @@ fn seed(lab: &mut Lab) -> Result<()> {
         DynamicImage::ImageRgb8(im).write_to(&mut buf, ImageFormat::Png)?;
         let p = prepare_photo(&buf.into_inner())?;
         let m = lab.media.store_photo(&p)?;
+        if let Some(meta) = lab.meta.as_mut() {
+            meta.record_photo(&m)?;
+        }
         lab.approved.approve(&p);
         seller.create(
             &mut lab.db,
@@ -521,11 +620,20 @@ fn main() -> Result<()> {
     }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let local_host = addr.to_string();
-    let private_host = std::env::args().nth(2);
+    let extra: Vec<String> = std::env::args().skip(2).collect();
+    let persistent = extra.iter().any(|a| a == "--persistent");
+    let hosts: Vec<&String> = extra
+        .iter()
+        .filter(|a| a.as_str() != "--persistent")
+        .collect();
+    if hosts.len() > 1 || extra.len() > 2 {
+        return Err("invalid arguments".into());
+    }
+    let private_host = hosts.first().map(|s| s.to_string());
     let host = private_host.as_deref().unwrap_or(&local_host).to_owned();
     if private_host.is_some()
         && (host.len() > 128
-            || !host.ends_with(":8443")
+            || !(host.ends_with(":8443") || host.ends_with(":8444"))
             || !host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)))
@@ -540,23 +648,63 @@ fn main() -> Result<()> {
     let server = Server::http(addr)?;
     let target = std::env::current_dir()?.join("target");
     std::fs::create_dir_all(&target)?;
-    let temp = tempfile::tempdir_in(target)?;
+    let temp = if persistent {
+        None
+    } else {
+        Some(tempfile::tempdir_in(&target)?)
+    };
+    let root = if let Some(temp) = &temp {
+        temp.path().to_path_buf()
+    } else {
+        target.join("persistent-lab")
+    };
+    std::fs::create_dir_all(&root)?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("instance.lock"))?;
+    lock.try_lock()?;
+    let meta = if persistent {
+        Some(LabMeta::open(&root.join("meta.db"))?)
+    } else {
+        None
+    };
+    let approved = if let Some(meta) = &meta {
+        meta.approvals()?
+    } else {
+        ApprovedPhotos::default()
+    };
     let mut lab = Lab {
-        db: PersistentCatalog::open(temp.path().join("catalog.db"))?,
-        media: MirroredMedia::open(temp.path().join("a"), temp.path().join("b"))?,
-        approved: ApprovedPhotos::default(),
+        db: PersistentCatalog::open(root.join("catalog.db"))?,
+        media: MirroredMedia::open(root.join("a"), root.join("b"))?,
+        approved,
+        meta,
+        login_attempts: 0,
         sessions: HashMap::new(),
         accounts: 0,
         uploads: 0,
         mutations: 0,
     };
     if private_host.is_some() {
-        seed(&mut lab)?;
+        let seed_needed = match &lab.meta {
+            Some(meta) => !meta.seeded()?,
+            None => true,
+        };
+        if seed_needed {
+            if lab.db.active_list(1)?.is_empty() {
+                seed(&mut lab)?;
+            }
+            if let Some(meta) = &lab.meta {
+                meta.mark_seeded()?;
+            }
+        }
     }
-    println!("PeopleMarket seller lab ready: {origin}/seller (test only, ephemeral accounts)");
+    println!("PeopleMarket seller lab ready: {origin}/seller (test only)");
     let mut last = Instant::now();
     loop {
-        if private_host.is_none() && last.elapsed() >= Duration::from_secs(1800) {
+        if !persistent && private_host.is_none() && last.elapsed() >= Duration::from_secs(1800) {
             break;
         }
         let Some(mut req) = server.recv_timeout(Duration::from_secs(5))? else {

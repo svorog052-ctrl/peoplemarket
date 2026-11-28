@@ -17,6 +17,10 @@ impl ApprovedPhotos {
         self.pairs
             .insert((p.manifest().main.clone(), p.manifest().thumbnail.clone()));
     }
+    /// Load a previously recorded local approval. Reads still verify blob hashes.
+    pub fn restore_approval(&mut self, p: PhotoRef) {
+        self.pairs.insert((p.main, p.thumbnail));
+    }
     fn contains(&self, p: &PhotoRef) -> bool {
         self.pairs.contains(&(p.main.clone(), p.thumbnail.clone()))
     }

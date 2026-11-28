@@ -16,3 +16,5 @@ jobs:
       - run: cargo +stable run --locked --example signed_listing
       - run: cargo +stable build --locked --example seller_catalog
       - run: python scripts/smoke_seller.py
+
+      - run: python scripts/smoke_persistent.py

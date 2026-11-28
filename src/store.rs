@@ -389,6 +389,14 @@ impl PersistentCatalog {
             None => Ok(None),
         }
     }
+    pub(crate) fn owned_identity_count(&self, author: PublicKey) -> Result<usize, StoreError> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM heads WHERE author=?1",
+            [author.to_hex()],
+            |r| r.get(0),
+        )?;
+        usize::try_from(n).map_err(|_| StoreError::Schema)
+    }
     pub(crate) fn owned_heads(
         &self,
         author: PublicKey,

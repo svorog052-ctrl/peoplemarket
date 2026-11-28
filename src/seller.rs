@@ -1,5 +1,5 @@
-//! Ephemeral, owner-scoped seller operations for the closed local lab.
-//! No persistent identity, account recovery, or public authentication.
+//! Owner-scoped seller operations for the closed local lab.
+//! Keys are supplied by the caller; no key storage or public authentication.
 use crate::{
     validate_received_json, ListingDraft, PersistentCatalog, PhotoManifest, PhotoRef, StoreError,
     StoreOutcome,
@@ -91,6 +91,10 @@ impl SellerDesk {
             created: 0,
         }
     }
+    /// Restore a desk from a caller-owned key. This does not persist the secret.
+    pub fn from_keys(keys: Keys) -> Self {
+        Self { keys, created: 0 }
+    }
     pub fn author(&self) -> PublicKey {
         self.keys.public_key()
     }
@@ -137,7 +141,7 @@ impl SellerDesk {
         photo: Option<&PhotoManifest>,
         now: u64,
     ) -> Result<Event, SellerError> {
-        if self.created >= 20 {
+        if self.created >= 20 || db.owned_identity_count(self.author())? >= 20 {
             return Err(SellerError::Limit);
         }
         draft.id = Keys::generate().public_key().to_hex();
