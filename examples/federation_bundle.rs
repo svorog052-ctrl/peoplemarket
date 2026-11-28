@@ -468,14 +468,134 @@ fn run(mode: &str, root: &Path, path: Option<&Path>, peer: Option<&Path>) -> Res
     }
     Ok(())
 }
+
+// Private HTML projection of locally approved *current* signed revisions.
+// Read-only lab. No account data, no approval via HTTP and no relay export.
+fn preview_response(
+    root: &Path,
+    policy: &Path,
+    target: &str,
+) -> Result<peoplemarket_core::WebResponse> {
+    use peoplemarket_core::{ApprovedPhotos, CatalogWeb, PersistentCatalog};
+    let raw = read(policy, 72 * 1024)?;
+    let v: Value = serde_json::from_slice(&raw)?;
+    let o = v
+        .as_object()
+        .filter(|o| o.len() == 2)
+        .ok_or("approval object")?;
+    if o.get("version").and_then(Value::as_u64) != Some(1) {
+        return Err("approval version".into());
+    }
+    let list = o
+        .get("approved")
+        .and_then(Value::as_array)
+        .filter(|a| a.len() <= 1024)
+        .ok_or("approval count")?;
+    let mut ids = HashSet::new();
+    for item in list {
+        let id = item.as_str().ok_or("approval id")?;
+        BlobId::parse(id)?;
+        if !ids.insert(id.to_owned()) {
+            return Err("duplicate approval".into());
+        }
+    }
+    let authors: Vec<String> =
+        serde_json::from_slice(&read(&root.join("federation-authors.json"), 4096)?)?;
+    let allow: HashSet<PublicKey> = authors
+        .iter()
+        .map(|s| PublicKey::parse(s))
+        .collect::<std::result::Result<_, _>>()?;
+    if allow.is_empty() || allow.len() > 32 || allow.len() != authors.len() {
+        return Err("author policy".into());
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("bundle.lock"))?;
+    lock.try_lock()?;
+    if !root.join("bundle.db").is_file() {
+        return Err("existing isolated bundle database required".into());
+    }
+    let media = MirroredMedia::open(root.join("a"), root.join("b"))?;
+    let db = FederationCatalog::open_with_media(
+        root.join("bundle.db"),
+        allow,
+        MirroredMedia::open(root.join("a"), root.join("b"))?,
+    )?;
+    let mut view = PersistentCatalog::open_in_memory()?;
+    let mut approved = ApprovedPhotos::default();
+    for e in db.active()? {
+        if !ids.contains(&e.id.to_hex()) {
+            continue;
+        }
+        let raw = e.as_json();
+        let v = validate_received_json(&raw, now())?;
+        // Never reveal an approved revision with missing or corrupted media.
+        for p in v.photos() {
+            media.verify_replica_jpeg(&p.main)?;
+            media.verify_replica_jpeg(&p.thumbnail)?;
+        }
+        for p in v.photos() {
+            approved.restore_approval(p.clone());
+        }
+        view.ingest(&raw, now())?;
+    }
+    let mut reply = CatalogWeb::new(&view, &media, &approved).get(target);
+    if reply.content_type.starts_with("text/html") {
+        let banner="<div class=\"notice\">Распределённый тестовый каталог · Только локально одобренные версии · Не совершайте сделки.</div>";
+        reply.body = String::from_utf8(reply.body)?
+            .replace("<main>", &format!("<main>{banner}"))
+            .into_bytes();
+    }
+    Ok(reply)
+}
+fn preview(root: &Path, policy: &Path, port: u16) -> Result<()> {
+    use std::net::SocketAddr;
+    use tiny_http::{Header, Method, Response, Server, StatusCode};
+    if port == 0 || !root.join("bundle.db").is_file() {
+        return Err("existing isolated lab required".into());
+    }
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let host = addr.to_string();
+    let server = Server::http(addr)?;
+    println!("Federated read-only preview: http://{host}/");
+    loop {
+        let req = server.recv()?;
+        let error = |status, text: &str| peoplemarket_core::WebResponse {
+            status,
+            content_type: "text/plain; charset=utf-8",
+            body: text.as_bytes().to_vec(),
+        };
+        let mut hosts = req.headers().iter().filter(|h| h.field.equiv("Host"));
+        let reply =
+            if hosts.next().is_none_or(|h| h.value.as_str() != host) || hosts.next().is_some() {
+                error(400, "Invalid Host")
+            } else if req.method() != &Method::Get {
+                error(405, "GET only")
+            } else {
+                preview_response(root, policy, req.url())
+                    .unwrap_or_else(|_| error(503, "Verified catalog unavailable"))
+            };
+        let mut response =
+            Response::from_data(reply.body).with_status_code(StatusCode(reply.status));
+        for (n,v) in [("Content-Type",reply.content_type),("Cache-Control","no-store"),("X-Content-Type-Options","nosniff"),("X-Frame-Options","DENY"),("Referrer-Policy","no-referrer"),("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")]{response.add_header(Header::from_bytes(n.as_bytes(),v.as_bytes()).map_err(|_|"header")?);}
+        if let Err(e) = req.respond(response) {
+            eprintln!("preview response: {e}");
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().skip(1).collect();
     match a.as_slice(){
         [mode,out,del,title] if mode=="--fixture"=>fixture(Path::new(out),Path::new(del),title),
         [mode,root,policy] if mode=="--init"=>init_node(Path::new(root),Path::new(policy)),
         [mode,root,path] if matches!(mode.as_str(),"--import"|"--export"|"--inventory")=>run(mode,Path::new(root),Some(Path::new(path)),None),
+        [mode,root,policy,port] if mode=="--preview"=>preview(Path::new(root),Path::new(policy),port.parse()?),
         [mode,root,peer,path] if mode=="--delta"=>run(mode,Path::new(root),Some(Path::new(path)),Some(Path::new(peer))),
         [mode,root] if mode=="--status"=>run(mode,Path::new(root),None,None),
-        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --init NEW_ROOT APPROVED_POLICY | --inventory ROOT FILE | --delta ROOT PEER_INVENTORY FILE | --status ROOT".into()),
+        _=>Err("usage: federation_bundle --fixture OUT DELETE TITLE | --import ROOT FILE | --export ROOT FILE | --init NEW_ROOT APPROVED_POLICY | --inventory ROOT FILE | --delta ROOT PEER_INVENTORY FILE | --preview ROOT APPROVALS PORT | --status ROOT".into()),
     }
 }
