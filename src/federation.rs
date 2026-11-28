@@ -6,6 +6,7 @@ use std::collections::HashSet;
 pub struct FederationCatalog {
     store: PersistentCatalog,
     authors: HashSet<PublicKey>,
+    media: Option<crate::MirroredMedia>,
 }
 impl FederationCatalog {
     pub fn open(
@@ -18,7 +19,17 @@ impl FederationCatalog {
         Ok(Self {
             store: PersistentCatalog::open(path)?,
             authors,
+            media: None,
         })
+    }
+    pub fn open_with_media(
+        path: impl AsRef<std::path::Path>,
+        authors: HashSet<PublicKey>,
+        media: crate::MirroredMedia,
+    ) -> Result<Self, StoreError> {
+        let mut node = Self::open(path, authors)?;
+        node.media = Some(media);
+        Ok(node)
     }
     pub fn ingest(&mut self, raw: &str, now: u64) -> Result<StoreOutcome, StoreError> {
         if raw.len() > MAX_EVENT_BYTES {
@@ -31,9 +42,16 @@ impl FederationCatalog {
         match e.kind.as_u16() {
             30402 => {
                 let v = validate_received_json(raw, now)?;
-                // Media federation will require a separate verified transport.
                 if !v.photos().is_empty() {
-                    return Err(StoreError::Schema);
+                    let media = self.media.as_ref().ok_or(StoreError::Schema)?;
+                    for p in v.photos() {
+                        media
+                            .verify_replica_jpeg(&p.main)
+                            .map_err(|_| StoreError::Schema)?;
+                        media
+                            .verify_replica_jpeg(&p.thumbnail)
+                            .map_err(|_| StoreError::Schema)?;
+                    }
                 }
             }
             5 => {

@@ -242,14 +242,23 @@ impl MirroredMedia {
             .or_else(|_| self.secondary.read(id))
             .map_err(|_| MediaError::Unavailable)
     }
-    /// Verify both replica copies and bounded JPEG decoding, not merely the file name.
-    pub fn verify_replica_jpeg(&self, id: &BlobId) -> Result<(), MediaError> {
-        let a = self.primary.read(id)?;
-        let b = self.secondary.read(id)?;
-        if a != b || a.is_empty() || image::guess_format(&a).ok() != Some(ImageFormat::Jpeg) {
+    /// Accept an already signed, content-addressed JPEG into the isolated federation lab.
+    /// No public content approval is implied.
+    pub fn stage_federated_jpeg(&self, id: &BlobId, bytes: &[u8]) -> Result<(), MediaError> {
+        Self::validate_federated_jpeg(id, bytes)?;
+        self.primary.put(id, bytes)?;
+        self.secondary.put(id, bytes)?;
+        Ok(())
+    }
+    pub fn validate_federated_jpeg(id: &BlobId, bytes: &[u8]) -> Result<(), MediaError> {
+        if bytes.is_empty()
+            || bytes.len() > MAX_BLOB
+            || BlobId::of(bytes) != *id
+            || image::guess_format(bytes).ok() != Some(ImageFormat::Jpeg)
+        {
             return Err(MediaError::Corrupt);
         }
-        let mut reader = ImageReader::with_format(Cursor::new(&a), ImageFormat::Jpeg);
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Jpeg);
         let mut limits = Limits::default();
         limits.max_image_width = Some(1600);
         limits.max_image_height = Some(1600);
@@ -262,6 +271,15 @@ impl MirroredMedia {
         }
         let _ = DynamicImage::from_decoder(decoder)?;
         Ok(())
+    }
+    /// Verify both replica copies and bounded JPEG decoding, not merely the file name.
+    pub fn verify_replica_jpeg(&self, id: &BlobId) -> Result<(), MediaError> {
+        let a = self.primary.read(id)?;
+        let b = self.secondary.read(id)?;
+        if a != b {
+            return Err(MediaError::Corrupt);
+        }
+        Self::validate_federated_jpeg(id, &a)
     }
     /// Repair absent copies only; never overwrite a corrupt or unexpected local file.
     pub fn repair_missing(&self, id: &BlobId) -> Result<(), MediaError> {

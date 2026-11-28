@@ -24,3 +24,6 @@ jobs:
 
       - run: cargo +stable build --locked --example federation_node
       - run: python scripts/smoke_federation.py
+
+      - run: cargo +stable build --locked --example federation_bundle
+      - run: python scripts/smoke_federation_bundle.py
