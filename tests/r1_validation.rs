@@ -154,3 +154,51 @@ fn old_signer_rejects_bad_city() {
     };
     assert!(d.sign(&Keys::generate()).is_err());
 }
+
+#[test]
+fn accepts_unicode_content_and_exact_time_boundary() {
+    let k = Keys::generate();
+    let tags = [
+        Tag::parse(["d", "велосипед"]).unwrap(),
+        Tag::parse(["title", "Велосипед"]).unwrap(),
+        Tag::parse(["location", "Москва"]).unwrap(),
+        Tag::parse(["price", "1.12345678", "EUR"]).unwrap(),
+    ];
+    let e = EventBuilder::new(Kind::from(30402u16), "Описание 😊\nВторая строка")
+        .tags(tags)
+        .custom_created_at(Timestamp::from_secs(1300))
+        .finalize(&k)
+        .unwrap();
+    assert!(validate_received_json(&e.as_json(), 1000).is_ok());
+}
+
+#[test]
+fn rejects_identical_duplicate_singleton() {
+    let k = Keys::generate();
+    let e = signed(&k, 1000, "Bike", &[&["title", "Bike"]]);
+    assert_eq!(
+        validate_received_json(&e.as_json(), 1000).unwrap_err(),
+        ValidationError::DuplicateField("title")
+    );
+}
+
+#[test]
+fn catalog_replaces_only_with_newer_revision() {
+    let k = Keys::generate();
+    let old = signed(&k, 1000, "Old", &[]);
+    let new = signed(&k, 1001, "New", &[]);
+    let mut c = Catalog::default();
+    assert_eq!(
+        c.insert(validate_received_json(&old.as_json(), 1001).unwrap()),
+        InsertOutcome::Added
+    );
+    assert_eq!(
+        c.insert(validate_received_json(&new.as_json(), 1001).unwrap()),
+        InsertOutcome::Replaced
+    );
+    assert_eq!(
+        c.insert(validate_received_json(&old.as_json(), 1001).unwrap()),
+        InsertOutcome::Stale
+    );
+    assert_eq!(c.get(k.public_key(), "bike").unwrap().event().id, new.id);
+}
